@@ -98,7 +98,116 @@ const rectOf = (a, b) => [
 ];
 const dims = ([x, y, r, b]) => [x, y, r - x, b - y];
 
-async function edit(name, json, done) {
+// The modal and the node use the same image-space overlay. No base image or
+// composite preview is written to the workflow, the input file or the API.
+function paintOverlay(g, W, H, bounds, contextImage, editImage, lineWidth) {
+  const [x, y, w, h] = dims(bounds);
+  g.save();
+  g.fillStyle = "rgba(6,10,17,.68)";
+  g.beginPath();
+  g.rect(0, 0, W, H);
+  g.rect(x, y, w, h);
+  g.fill("evenodd");
+  g.save();
+  g.beginPath();
+  g.rect(x, y, w, h);
+  g.clip();
+  g.globalAlpha = 0.32;
+  g.drawImage(contextImage, 0, 0);
+  g.globalAlpha = 0.64;
+  g.drawImage(editImage, 0, 0);
+  g.restore();
+  g.strokeStyle = colors[0];
+  g.lineWidth = lineWidth;
+  g.strokeRect(x, y, w, h);
+  g.restore();
+}
+
+function installPreview(node, file, state) {
+  const wrapper = document.createElement("div");
+  wrapper.style.cssText =
+    "width:100%;height:100%;display:grid;grid-template-rows:minmax(0,1fr) 18px;overflow:hidden;color:#abb7ca;text-align:center;font:12px/18px sans-serif;";
+  const canvas = document.createElement("canvas");
+  canvas.style.cssText = "width:100%;height:100%;object-fit:contain;min-height:0;min-width:0;";
+  const caption = document.createElement("div");
+  wrapper.append(canvas, caption);
+  // Replace only this node's ordinary input preview. Keep the native upload
+  // control, drag-and-drop and all original widget values intact.
+  node.hideOutputImages = true;
+  let revision = 0,
+    lastFile,
+    lastState;
+  const refresh = async (force = false, ready = null) => {
+    const name = file.value,
+      raw = state.value;
+    if (!force && name === lastFile && raw === lastState) return;
+    const token = ++revision;
+    lastFile = name;
+    lastState = raw;
+    canvas.width = 1;
+    caption.textContent = name ? "载入预览…" : "请选择图片";
+    if (!name || typeof name !== "string") return;
+    try {
+      const img = ready?.img ?? (await loadImage(sourceURL(name)));
+      if (token !== revision) return;
+      const W = img.naturalWidth,
+        H = img.naturalHeight;
+      let saved,
+        layers = ready?.layers;
+      if (raw) {
+        try {
+          saved = JSON.parse(raw);
+        } catch {}
+      }
+      const valid = matches(saved, name, W, H) && saved.box?.length === 4;
+      if (valid && !layers)
+        layers = await Promise.all([loadImage(saved.context), loadImage(saved.edit)]);
+      if (token !== revision || file.value !== name || state.value !== raw) return;
+      const ratio = Math.min(1, 2048 / Math.max(W, H));
+      canvas.width = Math.max(1, Math.round(W * ratio));
+      canvas.height = Math.max(1, Math.round(H * ratio));
+      const ctx = canvas.getContext("2d");
+      ctx.scale(canvas.width / W, canvas.height / H);
+      ctx.drawImage(img, 0, 0);
+      if (valid) {
+        paintOverlay(ctx, W, H, saved.box, ...layers, Math.max(2 / ratio, Math.max(W, H) / 300));
+        const [, , w, h] = dims(saved.box);
+        caption.textContent = "送图 " + w + " × " + h + "  ·  绿：上下文   红：编辑区";
+      } else
+        caption.textContent = W + " × " + H + "  ·  " + (raw ? "底图已改变，请重新框选" : "尚未框选");
+      node.setDirtyCanvas(true, true);
+    } catch (err) {
+      if (token === revision) caption.textContent = "预览加载失败，请重新选择图片";
+    }
+  };
+  const preview = node.addDOMWidget("tri_region_preview", "tri-region-preview", wrapper, {
+    serialize: false,
+    hideOnZoom: false,
+    getMinHeight: () => Math.min(360, Math.max(165, node.size[0] * 0.48)),
+    surfaces: { panel: "never", canvas: "shown", vueNode: "shown" },
+  });
+  preview.serialize = false;
+  preview.serializeValue = () => undefined;
+  node.onDrawBackground = () => {
+    if (file.value !== lastFile || state.value !== lastState) refresh();
+  };
+  const oldCallback = file.callback;
+  file.callback = function (...args) {
+    const result = oldCallback?.apply(this, args);
+    refresh(true);
+    return result;
+  };
+  const oldConfigure = node.onConfigure;
+  node.onConfigure = function (...args) {
+    const result = oldConfigure?.apply(this, args);
+    requestAnimationFrame(() => refresh());
+    return result;
+  };
+  requestAnimationFrame(() => refresh());
+  return refresh;
+}
+
+function sourceURL(name) {
   const parts = name.replaceAll("\\", "/").split("/");
   const query = new URLSearchParams({
     filename: parts.pop(),
@@ -106,7 +215,20 @@ async function edit(name, json, done) {
     type: "input",
     t: Date.now(),
   });
-  const img = await loadImage(api.apiURL("/view?" + query));
+  return api.apiURL("/view?" + query);
+}
+function matches(saved, name, W, H) {
+  return (
+    saved?.v === 1 &&
+    saved.name === name &&
+    saved.size?.join() === [W, H].join() &&
+    [saved.context, saved.edit].every(
+      (s) => typeof s === "string" && s.startsWith("data:image/png;base64,"),
+    )
+  );
+}
+async function edit(name, json, done) {
+  const img = await loadImage(sourceURL(name));
   const W = img.naturalWidth,
     H = img.naturalHeight;
   if (W * H > 36000000) throw Error("请使用不超过 3600 万像素的图片。");
@@ -115,14 +237,7 @@ async function edit(name, json, done) {
     try {
       saved = JSON.parse(json);
     } catch {}
-    if (
-      saved?.v === 1 &&
-      saved.name === name &&
-      saved.size?.join() === [W, H].join() &&
-      [saved.context, saved.edit].every(
-        (s) => typeof s === "string" && s.startsWith("data:image/png;base64,"),
-      )
-    ) {
+    if (matches(saved, name, W, H)) {
       initial = await Promise.all([loadImage(saved.context), loadImage(saved.edit)]);
     }
   }
@@ -329,23 +444,8 @@ async function edit(name, json, done) {
     if (origin) return;
     const cur = drag?.box || box;
     const [x, y, w, h] = dims(cur);
-    g.fillStyle = "rgba(6,10,17,.68)";
-    g.beginPath();
-    g.rect(0, 0, W, H);
-    g.rect(x, y, w, h);
-    g.fill("evenodd");
-    g.save();
-    g.beginPath();
-    g.rect(x, y, w, h);
-    g.clip();
-    for (const i of [1, 2]) {
-      g.globalAlpha = i === 1 ? 0.32 : 0.64;
-      g.drawImage(masks[i].canvas, 0, 0);
-    }
-    g.restore();
-    g.strokeStyle = g.fillStyle = colors[0];
-    g.lineWidth = 2 / scale;
-    g.strokeRect(x, y, w, h);
+    paintOverlay(g, W, H, cur, masks[1].canvas, masks[2].canvas, 2 / scale);
+    g.fillStyle = colors[0];
     if (!layer)
       for (const [a, b] of handles(cur)) g.fillRect(a - 4 / scale, b - 4 / scale, 8 / scale, 8 / scale);
     const q = poly ? { ...poly, points: [...poly.points, hover || poly.points.at(-1)] } : drag;
@@ -573,7 +673,10 @@ async function edit(name, json, done) {
         edit = masks[2].canvas.toDataURL();
       if ([context, edit].some((s) => s.length > 32000000 || !s.startsWith("data:image/png;")))
         throw Error("遮罩过大，请缩小图片或简化选区。");
-      done(JSON.stringify({ v: 1, name, size: [W, H], box, context, edit }));
+      done(JSON.stringify({ v: 1, name, size: [W, H], box, context, edit }), {
+        img,
+        layers: [masks[1].canvas, masks[2].canvas],
+      });
       close();
     } catch (e) {
       notify(e.message);
@@ -648,12 +751,13 @@ app.registerExtension({
         const name = file.value;
         if (!name || typeof name !== "string") return alert("请先上传或选择一张图片。");
         try {
-          await edit(name, state.value, (raw) => {
+          await edit(name, state.value, (raw, ready) => {
             if (!node.graph) throw Error("工作流发生变化，请重新打开编辑器。");
             if (file.value !== name) throw Error("底图已改变，请重新打开编辑器。");
             node.graph?.beforeChange?.();
             state.value = raw;
             state.callback?.(raw);
+            refresh(true, ready);
             node.graph?.afterChange?.();
             node.setDirtyCanvas(true, true);
           });
@@ -664,6 +768,7 @@ app.registerExtension({
       { serialize: false },
     );
     btn.serialize = false;
-    node.setSize([Math.max(node.size[0], 350), Math.max(node.size[1], 350)]);
+    const refresh = installPreview(node, file, state);
+    node.setSize([Math.max(node.size[0], 350), Math.max(node.size[1], 500)]);
   },
 });
