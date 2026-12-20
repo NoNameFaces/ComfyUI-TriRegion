@@ -120,6 +120,16 @@
           "links": [
             2
           ]
+        },
+        {
+          "name": "api_width",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "name": "api_height",
+          "type": "INT",
+          "links": []
         }
       ],
       "widgets_values": [

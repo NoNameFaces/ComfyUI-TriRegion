@@ -43,7 +43,8 @@ class RegionTest(unittest.TestCase):
                 return r.TriRegionEditor().prepare('a.png', mode, '测试', json.dumps(self.obj))
 
     def test_crop_and_guide(self):
-        crop, guide, edit, ctx, text, plan = self.prepare()
+        crop, guide, edit, ctx, text, plan, width, height = self.prepare()
+        self.assertEqual((width, height), (60, 50))
         self.assertTrue(np.array_equal(crop[0].numpy(), self.base[5:55, 10:70].astype(np.float32)/255))
         self.assertTrue(torch.equal(crop[ctx == 0], guide[ctx == 0]))
         self.assertTrue(torch.all(edit <= ctx))
@@ -54,7 +55,7 @@ class RegionTest(unittest.TestCase):
         self.assertEqual('测试', self.prepare(r.RAW)[4])
 
     def test_stitch(self):
-        *_, plan = self.prepare()
+        plan = self.prepare()[5]
         src = torch.from_numpy(self.base).float() / 255.
         batch = torch.zeros(2, 100, 120, 4)
         batch[1] = 1.
@@ -75,8 +76,11 @@ class RegionTest(unittest.TestCase):
         blue[19:25, 36:40] = False
         # Include two islands and a hole. The cached v1 box is deliberately stale.
         self.obj.update(v=2, blue=png(blue))
-        crop, guide, edit, ctx, text, plan = self.prepare()
+        crop, guide, edit, ctx, text, plan, width, height = self.prepare()
         self.assertEqual(plan['box'], (5, 3, 71, 43))
+        self.assertEqual((width, height), (66, 40))
+        self.assertIs(type(width), int)
+        self.assertIs(type(height), int)
         local = blue[3:43, 5:71]
         for image in (crop, guide):
             self.assertTrue(torch.all(image[0][~local] == 1))
@@ -99,9 +103,10 @@ class RegionTest(unittest.TestCase):
                 blue[y:b, x:rgt] = True
                 blue[22:25, 41:47] = False
                 self.obj.update(v=2, blue=png(blue), square=True)
-                crop, guide, edit, ctx, text, plan = self.prepare(r.SINGLE)
+                crop, guide, edit, ctx, text, plan, width, height = self.prepare(r.SINGLE)
                 w, h = rgt-x, b-y
                 d = max(w, h)
+                self.assertEqual((width, height), (d, d))
                 top, left = (d-h)//2, (d-w)//2
                 mask = np.zeros((d, d), bool)
                 mask[top:top+h, left:left+w] = blue[y:b, x:rgt]
@@ -123,6 +128,19 @@ class RegionTest(unittest.TestCase):
             self.obj.update(blue=blue)
             with self.assertRaises(ValueError):
                 self.prepare()
+
+    def test_output_order(self):
+        self.assertEqual(r.TriRegionEditor.RETURN_NAMES[5:], ("stitch", "api_width", "api_height"))
+        self.assertEqual(r.TriRegionEditor.RETURN_TYPES[5:], ("TRIREGION", "INT", "INT"))
+        self.assertEqual(len(self.prepare()), len(r.TriRegionEditor.RETURN_TYPES))
+
+    def test_input_alias_and_errors(self):
+        self.obj["name"] = r"folder\a.png [input]"
+        r.read_regions(json.dumps(self.obj), "folder/a.png", (80, 60))
+        for update, reason in [({"v": 3}, "版本"), ({"name": "new/a.png"}, "文件"),
+                               ({"size": [80, 61]}, "尺寸")]:
+            with self.assertRaisesRegex(ValueError, reason):
+                r.read_regions(json.dumps({**self.obj, **update}), "folder/a.png", (80, 60))
 
     def test_reject_invalid(self):
         for update in ({'box': [-1, 2, 60, 58]}, {'name': 'other.png'},

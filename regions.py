@@ -44,13 +44,25 @@ def decode_mask(url, size, box):
         return np.asarray(im.crop(box).getchannel("A")) >= 128
 
 
+def input_name(name):
+    # ComfyUI can annotate an input and Windows may use backslashes.
+    return name.removesuffix(" [input]").replace("\\", "/") if isinstance(name, str) else None
+
+
 def read_regions(regions, name, size):
     if not regions:
         raise ValueError("请点击「编辑三区域」，依次框选送图、上下文和编辑区并保存。")
-    obj = json.loads(regions)
-    if (obj.get("v") not in (1, 2) or obj.get("name") != name
-            or obj.get("size") != list(size)):
-        raise ValueError("图片已更换或尺寸变化，请重新打开三区域编辑器并保存。")
+    try:
+        obj = json.loads(regions)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("无法读取选区，请在「编辑三区域」中重新保存。") from exc
+    if not isinstance(obj, dict) or obj.get("v") not in (1, 2):
+        raise ValueError("选区版本不兼容。请完整更新插件、重启 ComfyUI 后按 Ctrl + F5 刷新。")
+    if input_name(obj.get("name")) != input_name(name):
+        raise ValueError("当前图片与选区记录的文件不同。请切回原图，或在新图上重新圈选并保存。")
+    if obj.get("size") != list(size):
+        raise ValueError(f"选区尺寸 {obj.get('size')} 与当前底图 {size[0]} × {size[1]} 不符。"
+                         "请检查是否覆盖了同名图片，或重新圈选并保存。")
     if obj["v"] == 1:
         # Old workflows stored only the rectangular selection.
         box = obj["box"]
@@ -122,9 +134,10 @@ def make_prompt(mode, prompt, ctx, edit, white=False):
 class TriRegionEditor:
     CATEGORY = "image/TriRegion"
     FUNCTION = "prepare"
-    RETURN_TYPES = ("IMAGE", "IMAGE", "MASK", "MASK", "STRING", "TRIREGION")
-    RETURN_NAMES = ("api_image", "guide_image", "edit_mask", "context_mask", "api_prompt", "stitch")
-    DESCRIPTION = "先选择图片，再打开编辑器。仅保留蓝色选区内的原图，选区外补白。双图模式请另接 guide_image。"
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MASK", "MASK", "STRING", "TRIREGION", "INT", "INT")
+    RETURN_NAMES = ("api_image", "guide_image", "edit_mask", "context_mask", "api_prompt", "stitch",
+                    "api_width", "api_height")
+    DESCRIPTION = "先选择图片，再打开编辑器。仅保留蓝色选区内的原图，选区外补白。双图模式请另接 guide_image。api_width 和 api_height 为实际送图宽高。"
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -173,7 +186,7 @@ class TriRegionEditor:
         return (torch.from_numpy(crop)[None], torch.from_numpy(guide)[None],
                 torch.from_numpy(edit.astype(np.float32))[None],
                 torch.from_numpy(ctx.astype(np.float32))[None],
-                make_prompt(mode, prompt, ctx, edit, white), plan)
+                make_prompt(mode, prompt, ctx, edit, white), plan, crop.shape[1], crop.shape[0])
 
 
 class TriRegionPaste:

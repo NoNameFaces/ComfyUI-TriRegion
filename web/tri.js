@@ -1,6 +1,11 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
+const dimensions = ["api_width", "api_height"];
+let backendReady = null;
+const restartHint =
+  "TriRegion 后台版本过旧。请先保存工作流，完全退出并重启 ComfyUI，再按 Ctrl + F5 刷新。";
+
 const ui = `
 <style>
 *{box-sizing:border-box}
@@ -163,6 +168,13 @@ function installPreview(node, file, state) {
   canvas.style.cssText = "width:100%;height:100%;object-fit:contain;min-height:0;min-width:0;";
   const caption = document.createElement("div");
   wrapper.append(canvas, caption);
+  if (backendReady === false) {
+    const warning = document.createElement("div");
+    warning.textContent = restartHint;
+    warning.style.cssText = "color:#ffd6ad;white-space:normal;padding:6px 8px;background:#432920";
+    wrapper.style.gridTemplateRows = "auto minmax(0,1fr) 18px";
+    wrapper.prepend(warning);
+  }
   // Replace only this node's ordinary input preview. Keep the native upload
   // control, drag-and-drop and all original widget values intact.
   node.hideOutputImages = true;
@@ -231,6 +243,10 @@ function installPreview(node, file, state) {
   const oldConfigure = node.onConfigure;
   node.onConfigure = function (...args) {
     const result = oldConfigure?.apply(this, args);
+    // Older workflows may replace the registered outputs with their six saved slots.
+    if (backendReady && this.outputs?.length === 6 && this.outputs[5].name === "stitch") {
+      for (const name of dimensions) this.addOutput(name, "INT");
+    }
     requestAnimationFrame(() => refresh());
     return result;
   };
@@ -238,8 +254,11 @@ function installPreview(node, file, state) {
   return refresh;
 }
 
+function inputName(name) {
+  return name?.replace?.(/ \[input\]$/, "").replaceAll("\\", "/");
+}
 function sourceURL(name) {
-  const parts = name.replaceAll("\\", "/").split("/");
+  const parts = inputName(name).split("/");
   const query = new URLSearchParams({
     filename: parts.pop(),
     subfolder: parts.join("/"),
@@ -254,7 +273,7 @@ function matches(saved, name, W, H) {
       (saved?.v === 2 &&
         typeof saved.blue === "string" &&
         saved.blue.startsWith("data:image/png;base64,"))) &&
-    saved.name === name &&
+    inputName(saved.name) === inputName(name) &&
     saved.size?.join() === [W, H].join() &&
     [saved.context, saved.edit].every(
       (s) => typeof s === "string" && s.startsWith("data:image/png;base64,"),
@@ -473,7 +492,11 @@ async function edit(name, json, done) {
     $("#ops").hidden = tool === "erase";
     $("#brush").hidden = tool !== "brush" && tool !== "erase";
 
-    $("#all").textContent = layer ? "选满上级" : "整张送图";
+    $("#all").textContent = ["整张送图", "继承蓝区", "继承绿区"][layer];
+    $("#all").title = layer
+      ? "继承上一级的完整选区，替换当前层并切换到减选 · Ctrl + A"
+      : "使用整张底图 · Ctrl + A";
+    $("#all").style.color = colors[Math.max(0, layer - 1)];
     $("#undo").disabled = !history.length && !poly;
     $("#redo").disabled = !future.length;
     $("#view").textContent = origin ? "看选区" : "看原图";
@@ -499,7 +522,7 @@ async function edit(name, json, done) {
     origin = false;
     layer = i;
     proof = false;
-    tool = ["lasso", "rect", "lasso"][i];
+    tool = "lasso";
     op = !i && hasMask(0) ? "set" : "add";
     sync();
   }
@@ -750,6 +773,12 @@ async function edit(name, json, done) {
     $("#" + t).onclick = () => {
       poly = drag = null;
       proof = false;
+      if (t === "all" && layer) {
+        if (!hasMask(layer - 1)) return notify("请先画出上一级选区。");
+        tool = "lasso";
+        op = "sub";
+        notify("已继承" + (layer === 1 ? "蓝区" : "绿区") + "，圈出想减去的部分即可");
+      }
       commit({ layer, tool: t, op: t === "invert" ? "add" : "set" });
     };
   $("#size").oninput = () => {
@@ -880,6 +909,10 @@ async function edit(name, json, done) {
 
 app.registerExtension({
   name: "TriRegion.Editor",
+  beforeRegisterNodeDef(_nodeType, data) {
+    if (data.name === "TriRegionEditor" && Array.isArray(data.output_name))
+      backendReady = dimensions.every((name, i) => data.output_name[6 + i] === name);
+  },
   nodeCreated(node) {
     if (node.comfyClass !== "TriRegionEditor") return;
     const get = (n) => node.widgets?.find((w) => w.name === n);
@@ -893,6 +926,7 @@ app.registerExtension({
       "编辑三区域",
       null,
       async () => {
+        if (backendReady === false) return alert(restartHint);
         const name = file.value;
         if (!name || typeof name !== "string") return alert("请先上传或选择一张图片。");
         try {
