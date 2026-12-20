@@ -68,6 +68,62 @@ class RegionTest(unittest.TestCase):
         out, = r.TriRegionPaste().paste(plan, batch[:, :50], 0, '允许拉伸')
         self.assertEqual(tuple(out.shape), (2, 60, 80, 3))
 
+    def test_irregular_tight_bounds_and_holes(self):
+        blue = np.zeros_like(self.ctx)
+        blue[3:40, 5:44] = True
+        blue[30:43, 51:71] = True
+        blue[19:25, 36:40] = False
+        # Include two islands and a hole. The cached v1 box is deliberately stale.
+        self.obj.update(v=2, blue=png(blue))
+        crop, guide, edit, ctx, text, plan = self.prepare()
+        self.assertEqual(plan['box'], (5, 3, 71, 43))
+        local = blue[3:43, 5:71]
+        for image in (crop, guide):
+            self.assertTrue(torch.all(image[0][~local] == 1))
+        self.assertTrue(np.array_equal(crop[0][local].numpy(),
+                                       self.base[blue].astype(np.float32)/255))
+        self.assertTrue(np.array_equal(ctx[0], (blue & self.ctx)[3:43, 5:71]))
+        self.assertTrue(np.array_equal(edit[0], (blue & self.expected)[3:43, 5:71]))
+        self.assertIn("纯白", text)
+        self.assertTrue(np.array_equal(plan["edit"], edit[0]))
+        out, = r.TriRegionPaste().paste(plan, torch.zeros_like(crop))
+        changed = self.expected & blue
+        self.assertTrue(torch.equal(out[0][~changed], torch.from_numpy(self.base[~changed]).float()/255))
+        self.assertTrue(torch.all(out[0][changed] == 0))
+
+    def test_square_padding_no_shift(self):
+        for box in [(6, 9, 70, 52), (24, 1, 51, 59)]:
+            with self.subTest(box=box):
+                x, y, rgt, b = box
+                blue = np.zeros_like(self.ctx)
+                blue[y:b, x:rgt] = True
+                blue[22:25, 41:47] = False
+                self.obj.update(v=2, blue=png(blue), square=True)
+                crop, guide, edit, ctx, text, plan = self.prepare(r.SINGLE)
+                w, h = rgt-x, b-y
+                d = max(w, h)
+                top, left = (d-h)//2, (d-w)//2
+                mask = np.zeros((d, d), bool)
+                mask[top:top+h, left:left+w] = blue[y:b, x:rgt]
+                self.assertEqual(tuple(crop.shape), (1, d, d, 3))
+                self.assertTrue(torch.all(crop[0][~mask] == 1))
+                self.assertTrue(torch.all(guide[0][~mask] == 1))
+                self.assertFalse(ctx[0][~mask].any())
+                self.assertFalse(edit[0][~mask].any())
+                self.assertIn(r.bounds(edit[0].numpy()), text)
+                result, = r.TriRegionPaste().paste(plan, 1-crop)
+                target = torch.from_numpy(self.base).float()/255
+                changed = self.expected & blue
+                target[changed] = 1-target[changed]
+                self.assertTrue(torch.equal(result[0], target))
+
+    def test_invalid_blue_is_never_sent(self):
+        self.obj.update(v=2)
+        for blue in (None, png(np.zeros_like(self.ctx)), png(~self.ctx)):
+            self.obj.update(blue=blue)
+            with self.assertRaises(ValueError):
+                self.prepare()
+
     def test_reject_invalid(self):
         for update in ({'box': [-1, 2, 60, 58]}, {'name': 'other.png'},
                        {'edit': png(~self.ctx)}, {'size': [100, 100]}):

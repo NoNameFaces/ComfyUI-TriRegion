@@ -34,7 +34,7 @@ hr{height:21px;border:0;border-left:1px solid #424958;margin:0 3px}
 canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none;outline:none}
 #notice{position:absolute;bottom:18px;left:50%;transform:translateX(-50%);background:#36252a;color:#ffd5db;border:1px solid #955465;border-radius:9px;padding:9px 16px;pointer-events:none}
 #notice:empty{display:none}
-input{accent-color:#86bbff;width:90px}
+#square{width:auto;margin:0 4px 0 0}label{display:flex;align-items:center;white-space:nowrap;color:#c1cddd}input{accent-color:#86bbff;width:90px}
 #px,#zoom,#info{font-variant-numeric:tabular-nums}
 #zoom{min-width:55px;text-align:center}
 #px{min-width:43px}
@@ -67,7 +67,7 @@ footer button{padding:4px 9px}
 <div id="ops" class="row">
 <button data-op="set">替换</button><button data-op="add">加选</button><button data-op="sub">减选</button>
 </div>
-<button id="invert" title="I · 只在上一级内反选">反选</button>
+<button id="invert" title="I · 蓝色在全图反选，绿和红只在各自上级内反选">反选</button>
 <button id="all">全选</button><button id="clear">清空</button>
 <span class="gap"></span>
 <div id="right" class="row">
@@ -76,7 +76,7 @@ footer button{padding:4px 9px}
 </div>
 </div>
 <div id="stage"><canvas tabindex="0"></canvas><div id="notice" role="status"></div></div>
-<footer><span id="info"></span><hr><span id="hint"></span><span class="gap"></span>
+<footer><label title="按长边补成正方形，短边两侧填白"><input type="checkbox" id="square">1:1 补白</label><button id="proof" title="检查实际送出的主图，隐藏所有彩色标记">预览送图</button><span id="info"></span><hr><span id="hint"></span><span class="gap"></span>
 <button id="minus">−</button><span id="zoom"></span><button id="plus">＋</button><button id="fit">适应画布</button></footer>
 </dialog>`;
 
@@ -100,8 +100,36 @@ const dims = ([x, y, r, b]) => [x, y, r - x, b - y];
 
 // The modal and the node use the same image-space overlay. No base image or
 // composite preview is written to the workflow, the input file or the API.
-function paintOverlay(g, W, H, bounds, contextImage, editImage, lineWidth) {
+function outputSize(bounds, square) {
+  const [, , w, h] = dims(bounds);
+  return square ? [Math.max(w, h), Math.max(w, h)] : [w, h];
+}
+function loadLayers(saved) {
+  return Promise.all([
+    saved.v === 2 ? loadImage(saved.blue) : null,
+    loadImage(saved.context),
+    loadImage(saved.edit),
+  ]);
+}
+// The target canvas already holds the original image. Inside the bounding
+// rectangle keep only the opaque blue pixels, then back them with white.
+function whiten(g, bounds, blue) {
+  if (!blue) return;
+  g.save();
+  g.beginPath();
+  g.rect(...dims(bounds));
+  g.clip();
+  g.globalCompositeOperation = "destination-in";
+  g.drawImage(blue, 0, 0);
+  g.globalCompositeOperation = "destination-over";
+  g.fillStyle = "#fff";
+  g.fillRect(...dims(bounds));
+  g.restore();
+}
+function paintOverlay(g, W, H, bounds, blue, contextImage, editImage, lineWidth, tint = false) {
   const [x, y, w, h] = dims(bounds);
+  if (!w || !h) return;
+  whiten(g, bounds, blue);
   g.save();
   g.fillStyle = "rgba(6,10,17,.68)";
   g.beginPath();
@@ -112,6 +140,10 @@ function paintOverlay(g, W, H, bounds, contextImage, editImage, lineWidth) {
   g.beginPath();
   g.rect(x, y, w, h);
   g.clip();
+  if (tint && blue) {
+    g.globalAlpha = 0.16;
+    g.drawImage(blue, 0, 0);
+  }
   g.globalAlpha = 0.32;
   g.drawImage(contextImage, 0, 0);
   g.globalAlpha = 0.64;
@@ -160,8 +192,7 @@ function installPreview(node, file, state) {
         } catch {}
       }
       const valid = matches(saved, name, W, H) && saved.box?.length === 4;
-      if (valid && !layers)
-        layers = await Promise.all([loadImage(saved.context), loadImage(saved.edit)]);
+      if (valid && !layers) layers = await loadLayers(saved);
       if (token !== revision || file.value !== name || state.value !== raw) return;
       const ratio = Math.min(1, 2048 / Math.max(W, H));
       canvas.width = Math.max(1, Math.round(W * ratio));
@@ -171,8 +202,8 @@ function installPreview(node, file, state) {
       ctx.drawImage(img, 0, 0);
       if (valid) {
         paintOverlay(ctx, W, H, saved.box, ...layers, Math.max(2 / ratio, Math.max(W, H) / 300));
-        const [, , w, h] = dims(saved.box);
-        caption.textContent = "送图 " + w + " × " + h + "  ·  绿：上下文   红：编辑区";
+        const [w, h] = outputSize(saved.box, saved.square);
+        caption.textContent = "送图 " + w + " × " + h + "  ·  蓝外补白  /  绿：参考  /  红：编辑";
       } else
         caption.textContent = W + " × " + H + "  ·  " + (raw ? "底图已改变，请重新框选" : "尚未框选");
       node.setDirtyCanvas(true, true);
@@ -219,7 +250,10 @@ function sourceURL(name) {
 }
 function matches(saved, name, W, H) {
   return (
-    saved?.v === 1 &&
+    (saved?.v === 1 ||
+      (saved?.v === 2 &&
+        typeof saved.blue === "string" &&
+        saved.blue.startsWith("data:image/png;base64,"))) &&
     saved.name === name &&
     saved.size?.join() === [W, H].join() &&
     [saved.context, saved.edit].every(
@@ -238,7 +272,7 @@ async function edit(name, json, done) {
       saved = JSON.parse(json);
     } catch {}
     if (matches(saved, name, W, H)) {
-      initial = await Promise.all([loadImage(saved.context), loadImage(saved.edit)]);
+      initial = await loadLayers(saved);
     }
   }
   // A dedicated document keeps ComfyUI's capture-phase shortcuts (notably
@@ -263,14 +297,17 @@ async function edit(name, json, done) {
     c.height = H;
     return c.getContext("2d", { willReadFrequently: true });
   };
-  const masks = [null, makeMask(), makeMask()];
-  if (!masks[1] || !masks[2]) {
+  const masks = [makeMask(), makeMask(), makeMask()];
+  if (masks.some((c) => !c)) {
     host.remove();
     throw Error("画布过大，建议先缩小原图。");
   }
+  let solid = false,
+    proof = false;
+  $("#square").checked = !!(initial && saved.v === 2 && saved.square);
   let box,
     layer = initial ? 2 : 0,
-    tool = initial ? "lasso" : "rect",
+    tool = "lasso",
     op = "add";
   let vw,
     vh,
@@ -286,14 +323,61 @@ async function edit(name, json, done) {
     timer;
   const history = [],
     future = [];
-  const full = [0, 0, W, H];
   function reset() {
-    box = initial ? saved.box.slice() : full.slice();
-    for (const i of [1, 2]) {
+    for (const i of [0, 1, 2]) {
       const c = masks[i];
       c.clearRect(0, 0, W, H);
-      if (initial) c.drawImage(initial[i - 1], 0, 0);
+      if (initial?.[i]) c.drawImage(initial[i], 0, 0);
+      else if (initial && i === 0) {
+        c.fillStyle = colors[0];
+        c.fillRect(...dims(saved.box));
+      }
     }
+    box = initial ? saved.box.slice() : [0, 0, 0, 0];
+    solid = !!initial && (saved.v === 1 || saved.solid === true);
+  }
+
+  // Rasterize the blue selection at source resolution once per edit.
+  // A hard threshold agrees with the Python mask decoder and prevents
+  // antialiasing from revealing pixels around holes and cutouts.
+  function blueBounds() {
+    let left = W,
+      top = H,
+      right = 0,
+      bottom = 0,
+      count = 0;
+    const c = masks[0];
+    for (let y = 0; y < H; y += 128) {
+      const h = Math.min(128, H - y);
+      const tile = c.getImageData(0, y, W, h),
+        a = tile.data;
+      let changed = false;
+      for (let j = 0, k = 3; j < h; j++) {
+        let first = W,
+          last = -1;
+        for (let i = 0; i < W; i++, k += 4) {
+          const alpha = a[k];
+          if (alpha > 0 && alpha < 255) {
+            a[k] = alpha >= 128 ? 255 : 0;
+            changed = true;
+          }
+          if (alpha >= 128) {
+            if (i < first) first = i;
+            last = i;
+            count++;
+          }
+        }
+        if (last >= 0) {
+          left = Math.min(left, first);
+          right = Math.max(right, last + 1);
+          top = Math.min(top, y + j);
+          bottom = y + j + 1;
+        }
+      }
+      if (changed) c.putImageData(tile, 0, y);
+    }
+    solid = count > 0 && count === (right - left) * (bottom - top);
+    box = count ? [left, top, right, bottom] : [0, 0, 0, 0];
   }
   function notify(t) {
     clearTimeout(timer);
@@ -302,6 +386,8 @@ async function edit(name, json, done) {
   }
   function hasMask(i) {
     const [x, y, w, h] = dims(box);
+    if (!w || !h) return false;
+    if (i === 0) return true;
     for (let k = 0; k < h; k += 128) {
       const a = masks[i].getImageData(x, y + k, w, Math.min(128, h - k)).data;
       for (let j = 3; j < a.length; j += 4) if (a[j] >= 128) return true;
@@ -327,38 +413,33 @@ async function edit(name, json, done) {
   }
   // Keep child pixels clipped even if a parent is shrunk and expanded later.
   function apply(q) {
-    if (q.layer === 0) box = q.box.slice();
-    else {
-      const c = masks[q.layer];
-      c.save();
-      if (q.op === "set" || q.tool === "clear") c.clearRect(0, 0, W, H);
-      c.fillStyle = c.strokeStyle = colors[q.layer];
-      if (q.tool === "invert") c.globalCompositeOperation = "xor";
-      else if (q.op === "sub") c.globalCompositeOperation = "destination-out";
-      if (q.tool === "invert" || q.tool === "all") c.fillRect(0, 0, W, H);
-      else if (q.tool !== "clear") {
-        if (path(c, q)) c.stroke();
-        else c.fill();
-      }
-      c.restore();
+    const c = masks[q.layer];
+    c.save();
+    if (q.op === "set" || q.tool === "clear") c.clearRect(0, 0, W, H);
+    c.fillStyle = c.strokeStyle = colors[q.layer];
+    if (q.tool === "invert") c.globalCompositeOperation = "xor";
+    else if (q.op === "sub") c.globalCompositeOperation = "destination-out";
+    if (q.tool === "invert" || q.tool === "all") c.fillRect(0, 0, W, H);
+    else if (q.tool !== "clear") {
+      if (q.box) c.fillRect(...dims(q.box));
+      else if (path(c, q)) c.stroke();
+      else c.fill();
     }
-    const [x, y, r, b] = box,
-      a = masks[1],
-      e = masks[2];
-    if (q.layer !== 2) {
-      a.clearRect(0, 0, W, y);
-      a.clearRect(0, b, W, H - b);
-      a.clearRect(0, y, x, b - y);
-      a.clearRect(r, y, W - r, b - y);
+    c.restore();
+    if (q.layer === 0) blueBounds();
+    // A child is limited by actual parent pixels, including holes.
+    for (let i = Math.max(1, q.layer); i <= 2; i++) {
+      const child = masks[i];
+      child.save();
+      child.globalCompositeOperation = "destination-in";
+      child.drawImage(masks[i - 1].canvas, 0, 0);
+      child.restore();
     }
-    e.save();
-    e.globalCompositeOperation = "destination-in";
-    e.drawImage(a.canvas, 0, 0);
-    e.restore();
   }
   function commit(q) {
     apply(q);
     history.push(q);
+    if (q.layer === 0 && q.op === "set") op = ["all", "rect"].includes(q.tool) ? "set" : "add";
     future.length = 0;
     origin = false;
     sync();
@@ -387,36 +468,43 @@ async function edit(name, json, done) {
     for (const b of buttons("[data-layer]")) b.classList.toggle("on", +b.dataset.layer === layer);
     for (const b of buttons("[data-tool]")) {
       b.classList.toggle("on", b.dataset.tool === tool);
-      b.disabled = !layer && b.dataset.tool !== "rect";
     }
     for (const b of buttons("[data-op]")) b.classList.toggle("on", b.dataset.op === op);
-    $("#ops").hidden = !layer || tool === "erase";
+    $("#ops").hidden = tool === "erase";
     $("#brush").hidden = tool !== "brush" && tool !== "erase";
-    $("#invert").disabled = $("#clear").disabled = !layer;
+
     $("#all").textContent = layer ? "选满上级" : "整张送图";
     $("#undo").disabled = !history.length && !poly;
     $("#redo").disabled = !future.length;
     $("#view").textContent = origin ? "看选区" : "看原图";
-    const [, , w, h] = dims(box);
-    $("#info").textContent = "送图 " + w + " × " + h;
-    $("#hint").textContent = !layer
-      ? "拖出送图框，拖角调整 · 滚轮缩放，空格拖动画布"
+    const [w, h] = outputSize(box, $("#square").checked);
+    $("#info").textContent = w ? "送图 " + w + " × " + h : "蓝区为空";
+    if (!w) proof = false;
+    $("#proof").disabled = !w;
+    $("#proof").classList.toggle("on", proof);
+    $("#proof").textContent = proof ? "返回编辑" : "预览送图";
+    $("#hint").textContent = proof
+      ? "仅预览 API 主图 · 点击画面返回"
       : tool === "poly"
         ? "逐点单击，双击或 Enter 闭合 · Esc 取消"
-        : "Shift 加选 · Alt 减选 · I 反选 · 空格拖动 · 滚轮缩放";
+        : !layer
+          ? "圈内保留，圈外填白 · Shift 加选 · Alt 减选 · I 反选"
+          : "Shift 加选 · Alt 减选 · I 反选 · 空格拖动 · 滚轮缩放";
     render();
   }
   function changeLayer(i) {
+    if (i > 0 && !hasMask(0)) return notify("请先画蓝色送图范围，或点击整张送图。");
     if (i === 2 && !hasMask(1)) return notify("请先在绿色上下文层画出参考范围。");
     poly = drag = null;
     origin = false;
     layer = i;
-    tool = ["rect", "rect", "lasso"][i];
-    op = "add";
+    proof = false;
+    tool = ["lasso", "rect", "lasso"][i];
+    op = !i && hasMask(0) ? "set" : "add";
     sync();
   }
   function changeTool(t) {
-    if (!layer && t !== "rect") return;
+    proof = false;
     poly = drag = null;
     tool = t;
     origin = false;
@@ -437,6 +525,24 @@ async function edit(name, json, done) {
     schedule = 0;
     g.setTransform(canvas.width / vw, 0, 0, canvas.height / vh, 0, 0);
     g.clearRect(0, 0, vw, vh);
+    if (proof) {
+      const [x, y, w, h] = dims(box),
+        [ow, oh] = outputSize(box, $("#square").checked);
+      const ratio = Math.min((vw - 44) / ow, (vh - 42) / oh);
+      const dx = Math.floor((ow - w) / 2),
+        dy = Math.floor((oh - h) / 2);
+      g.save();
+      g.translate((vw - ow * ratio) / 2, (vh - oh * ratio) / 2);
+      g.scale(ratio, ratio);
+      g.fillStyle = "#fff";
+      g.fillRect(0, 0, ow, oh);
+      g.translate(dx - x, dy - y);
+      g.drawImage(img, x, y, w, h, x, y, w, h);
+      whiten(g, box, masks[0].canvas);
+      g.restore();
+      $("#zoom").textContent = Math.round(ratio * 100) + "%";
+      return;
+    }
     g.translate(ox, oy);
     g.scale(scale, scale);
     g.drawImage(img, 0, 0);
@@ -444,15 +550,26 @@ async function edit(name, json, done) {
     if (origin) return;
     const cur = drag?.box || box;
     const [x, y, w, h] = dims(cur);
-    paintOverlay(g, W, H, cur, masks[1].canvas, masks[2].canvas, 2 / scale);
+    paintOverlay(
+      g,
+      W,
+      H,
+      cur,
+      drag?.box ? null : masks[0].canvas,
+      masks[1].canvas,
+      masks[2].canvas,
+      2 / scale,
+      !layer,
+    );
     g.fillStyle = colors[0];
-    if (!layer)
+    if (!layer && solid && tool === "rect" && op === "set")
       for (const [a, b] of handles(cur)) g.fillRect(a - 4 / scale, b - 4 / scale, 8 / scale, 8 / scale);
     const q = poly ? { ...poly, points: [...poly.points, hover || poly.points.at(-1)] } : drag;
     if (q?.points) {
       g.save();
       g.beginPath();
-      g.rect(x, y, w, h);
+      if (layer) g.rect(x, y, w, h);
+      else g.rect(0, 0, W, H);
       g.clip();
       g.strokeStyle = g.fillStyle = q.op === "sub" ? "#fff" : colors[layer];
       g.lineWidth = 1.8 / scale;
@@ -512,7 +629,7 @@ async function edit(name, json, done) {
   }
   canvas.onwheel = (e) => {
     e.preventDefault();
-    if (!drag) zoom(e.deltaY < 0 ? 1.16 : 1 / 1.16, e.offsetX, e.offsetY);
+    if (!drag && !proof) zoom(e.deltaY < 0 ? 1.16 : 1 / 1.16, e.offsetX, e.offsetY);
   };
   canvas.oncontextmenu = (e) => {
     e.preventDefault();
@@ -521,6 +638,11 @@ async function edit(name, json, done) {
   };
   canvas.onpointerdown = (e) => {
     if (drag || e.button === 2) return;
+    if (proof) {
+      proof = false;
+      sync();
+      return;
+    }
     canvas.focus();
     canvas.setPointerCapture(e.pointerId);
     const p = pos(e);
@@ -530,15 +652,17 @@ async function edit(name, json, done) {
       return;
     }
     origin = false;
-    if (!layer) {
-      const hs = handles(box);
+    if (!layer && tool === "rect" && op === "set" && !e.shiftKey && !e.altKey) {
+      const hs = solid ? handles(box) : [];
       const corner = hs.findIndex(([x, y]) => Math.hypot(x - p[0], y - p[1]) * scale < 11);
       drag = {
         layer,
         base: corner < 0 ? p : hs[(corner + 2) % 4],
         box: box.slice(),
         start: p,
-        move: e.shiftKey,
+        op: "set",
+        tool: "rect",
+        move: solid && (e.ctrlKey || e.metaKey),
       };
     } else {
       const q = {
@@ -577,7 +701,7 @@ async function edit(name, json, done) {
       if (list.at(-1).join() !== p.join()) list.push(p);
     }
     if (drag?.box) {
-      const [, , w, h] = dims(drag.box);
+      const [w, h] = outputSize(drag.box, $("#square").checked);
       $("#info").textContent = "送图 " + w + " × " + h;
     }
     if (drag || poly || tool === "brush" || tool === "erase") render();
@@ -592,6 +716,7 @@ async function edit(name, json, done) {
     if (q.box && (q.box[0] >= q.box[2] || q.box[1] >= q.box[3])) return sync();
     if (q.tool === "lasso" && q.points.length < 3) return sync();
     if (
+      !q.box &&
       q.tool === "rect" &&
       dims(rectOf(q.points[0], q.points.at(-1)))
         .slice(2)
@@ -624,10 +749,7 @@ async function edit(name, json, done) {
   for (const t of ["all", "invert", "clear"])
     $("#" + t).onclick = () => {
       poly = drag = null;
-      if (!layer) {
-        if (t === "all") commit({ layer, box: full.slice() });
-        return;
-      }
+      proof = false;
       commit({ layer, tool: t, op: t === "invert" ? "add" : "set" });
     };
   $("#size").oninput = () => {
@@ -639,7 +761,15 @@ async function edit(name, json, done) {
   $("#fit").onclick = fit;
   $("#minus").onclick = () => zoom(0.8);
   $("#plus").onclick = () => zoom(1.25);
+  $("#proof").onclick = () => {
+    if (poly) return notify("请先闭合多边形。");
+    proof = !proof;
+    origin = false;
+    sync();
+  };
+  $("#square").onchange = sync;
   $("#view").onclick = () => {
+    proof = false;
     origin = !origin;
     sync();
   };
@@ -653,11 +783,15 @@ async function edit(name, json, done) {
     win.removeEventListener("blur", blur);
     modal.close();
     host.remove();
-    for (const i of [1, 2]) masks[i].canvas.width = 0;
+    for (const c of masks) c.canvas.width = 0;
     canvas.width = 0;
   }
   function cancel() {
-    if (!history.length || confirm("放弃本次尚未保存的选区？")) close();
+    if (
+      (!history.length && $("#square").checked === !!(initial && saved.square)) ||
+      confirm("放弃本次尚未保存的选区？")
+    )
+      close();
   }
   $("#cancel").onclick = cancel;
   modal.oncancel = (e) => {
@@ -666,16 +800,21 @@ async function edit(name, json, done) {
   };
   $("#save").onclick = () => {
     if (poly) return notify("请先双击或按 Enter 闭合多边形。");
+    if (!hasMask(0)) return notify("蓝色送图区为空，请圈选后再保存。");
+    const square = $("#square").checked;
+    if (square && outputSize(box, true)[0] > 6000)
+      return notify("补白后图片过大，请关闭 1:1 或缩小蓝区。");
     if (!hasMask(1)) return notify("上下文为空，请在第 2 层框选参考区。");
     if (!hasMask(2)) return notify("编辑区为空，请在绿色范围内圈选需要修改的部分。");
     try {
-      const context = masks[1].canvas.toDataURL(),
+      const blue = masks[0].canvas.toDataURL(),
+        context = masks[1].canvas.toDataURL(),
         edit = masks[2].canvas.toDataURL();
-      if ([context, edit].some((s) => s.length > 32000000 || !s.startsWith("data:image/png;")))
+      if ([blue, context, edit].some((s) => s.length > 32000000 || !s.startsWith("data:image/png;")))
         throw Error("遮罩过大，请缩小图片或简化选区。");
-      done(JSON.stringify({ v: 1, name, size: [W, H], box, context, edit }), {
+      done(JSON.stringify({ v: 2, name, size: [W, H], box, blue, solid, square, context, edit }), {
         img,
-        layers: [masks[1].canvas, masks[2].canvas],
+        layers: masks.map((c) => c.canvas),
       });
       close();
     } catch (e) {
@@ -697,6 +836,11 @@ async function edit(name, json, done) {
     e.preventDefault();
     if (e.repeat && !["[", "]", "z"].includes(k)) return;
     if (k === "escape") {
+      if (proof) {
+        proof = false;
+        sync();
+        return;
+      }
       if (drag || poly) {
         drag = poly = null;
         sync();
@@ -709,6 +853,7 @@ async function edit(name, json, done) {
     else if (k === "i") $("#invert").click();
     else if (k === "a" && ctrl) $("#all").click();
     else if (ctrl) return;
+    else if (k === "q") $("#proof").click();
     else if (k === "v") $("#view").click();
     else if (k === "f") fit();
     else if (["1", "2", "3"].includes(k)) changeLayer(+k - 1);

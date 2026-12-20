@@ -48,20 +48,37 @@ def read_regions(regions, name, size):
     if not regions:
         raise ValueError("请点击「编辑三区域」，依次框选送图、上下文和编辑区并保存。")
     obj = json.loads(regions)
-    if (obj.get("v") != 1 or obj.get("name") != name
+    if (obj.get("v") not in (1, 2) or obj.get("name") != name
             or obj.get("size") != list(size)):
         raise ValueError("图片已更换或尺寸变化，请重新打开三区域编辑器并保存。")
-    box = obj["box"]
-    if len(box) != 4 or any(type(i) is not int for i in box):
-        raise ValueError("送图框坐标无效。")
-    x, y, r, b = box
-    if not (0 <= x < r <= size[0] and 0 <= y < b <= size[1]):
-        raise ValueError("送图范围越界。")
-    context = decode_mask(obj["context"], size, box)
+    if obj["v"] == 1:
+        # Old workflows stored only the rectangular selection.
+        box = obj["box"]
+        if len(box) != 4 or any(type(i) is not int for i in box):
+            raise ValueError("送图框坐标无效。")
+        x, y, r, b = box
+        if not (0 <= x < r <= size[0] and 0 <= y < b <= size[1]):
+            raise ValueError("送图范围越界。")
+        blue = np.ones((b - y, r - x), dtype=bool)
+        square = False
+    else:
+        # Recompute the tight box from the alpha mask rather than trusting
+        # the preview's cached coordinates. PIL crop right/bottom are exclusive.
+        blue = decode_mask(obj.get("blue"), size, (0, 0, *size))
+        rows = np.flatnonzero(blue.any(axis=1))
+        cols = np.flatnonzero(blue.any(axis=0))
+        if not rows.size:
+            raise ValueError("蓝色送图区为空，请先圈选要送给 API 的部分。")
+        x, y = int(cols[0]), int(rows[0])
+        r, b = int(cols[-1]) + 1, int(rows[-1]) + 1
+        box = (x, y, r, b)
+        blue = blue[y:b, x:r]
+        square = obj.get("square") is True
+    context = decode_mask(obj["context"], size, box) & blue
     edit = decode_mask(obj["edit"], size, box) & context
     if not context.any() or not edit.any():
         raise ValueError("上下文和编辑区不能为空，请检查两个区域是否相交。")
-    return tuple(box), context, edit
+    return tuple(box), blue, context, edit, square
 
 
 def guide_image(crop, context, edit):
@@ -86,7 +103,7 @@ def bounds(mask):
             f"右 {(x[-1]+1)/w:.2%}、下 {(y[-1]+1)/h:.2%}")
 
 
-def make_prompt(mode, prompt, ctx, edit):
+def make_prompt(mode, prompt, ctx, edit, white=False):
     if mode == RAW:
         return prompt
     if mode == DUAL:
@@ -95,6 +112,8 @@ def make_prompt(mode, prompt, ctx, edit):
     else:
         intro = ("以下为相对整张输入图的选区外接框，原点在左上角，横向向右、纵向向下。"
                  f"重点参考区（{bounds(ctx)}），编辑区（{bounds(edit)}）。")
+    if white:
+        intro += "保持选区外的纯白填充区域不变，不要扩图或重新构图。"
     return (intro + "保留全图信息，优先参考重点区域的光影、结构和纹理。"
             "只修改编辑区内指定的内容，返回与原图构图、视角、比例和尺寸一致的完整画面，不裁切，不放大局部。"
             + ("\n编辑要求：" + prompt.strip() if prompt.strip() else ""))
@@ -105,7 +124,7 @@ class TriRegionEditor:
     FUNCTION = "prepare"
     RETURN_TYPES = ("IMAGE", "IMAGE", "MASK", "MASK", "STRING", "TRIREGION")
     RETURN_NAMES = ("api_image", "guide_image", "edit_mask", "context_mask", "api_prompt", "stitch")
-    DESCRIPTION = "先选择图片，再打开编辑器。api_image 保留送图框内的原图。双图模式请另接 guide_image。"
+    DESCRIPTION = "先选择图片，再打开编辑器。仅保留蓝色选区内的原图，选区外补白。双图模式请另接 guide_image。"
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -131,14 +150,30 @@ class TriRegionEditor:
             if raw.width * raw.height > LIMIT or getattr(raw, "is_animated", False):
                 raise ValueError("仅支持 3600 万像素以内的静态图片。")
             base = ImageOps.exif_transpose(raw).convert("RGB")
-        box, ctx, edit = read_regions(regions, image, base.size)
-        crop = np.asarray(base.crop(box), dtype=np.float32) / 255.0
+        box, blue, ctx, edit, square = read_regions(regions, image, base.size)
+        h, w = blue.shape
+        side = max(h, w)
+        if square and side * side > LIMIT:
+            raise ValueError("正方形补白后超过 3600 万像素，请关闭 1:1 补白或缩小蓝区。")
+        dh, dw = (side - h, side - w) if square else (0, 0)
+        top, left = dh // 2, dw // 2
+        # Whiten before creating either image. The original stays in the local
+        # stitch plan. The outgoing tensors never reference the source buffer.
+        pixels = np.array(base.crop(box), dtype=np.uint8)
+        pixels[~blue] = 255
+        plan = {"base": base, "box": box, "edit": edit, "pad": (top, left, dh, dw)}
+        if dh or dw:
+            pad = ((top, dh - top), (left, dw - left))
+            pixels = np.pad(pixels, (*pad, (0, 0)), constant_values=255)
+            ctx = np.pad(ctx, pad)
+            edit = np.pad(edit, pad)
+        crop = pixels.astype(np.float32) / 255.0
         guide = guide_image(crop, ctx, edit)
-        plan = {"base": base, "box": box, "edit": edit}
+        white = bool(dh or dw or not blue.all())
         return (torch.from_numpy(crop)[None], torch.from_numpy(guide)[None],
                 torch.from_numpy(edit.astype(np.float32))[None],
                 torch.from_numpy(ctx.astype(np.float32))[None],
-                make_prompt(mode, prompt, ctx, edit), plan)
+                make_prompt(mode, prompt, ctx, edit, white), plan)
 
 
 class TriRegionPaste:
@@ -159,7 +194,8 @@ class TriRegionPaste:
 
     def paste(self, stitch, edited_image, feather_px=0, size_policy="严格等比例"):
         x, y, r, b = stitch["box"]
-        w, h = r - x, b - y
+        top, left, dh, dw = stitch.get("pad", (0, 0, 0, 0))
+        w, h = r - x + dw, b - y + dh
         if edited_image.ndim != 4 or edited_image.shape[-1] not in (3, 4):
             raise ValueError("请接入 API 返回的 RGB 或 RGBA 图像。")
         result = edited_image[..., :3].detach().to(device="cpu", dtype=torch.float32)
@@ -170,6 +206,7 @@ class TriRegionPaste:
             result = F.interpolate(result.movedim(-1, 1), size=(h, w),
                                    mode="bilinear", align_corners=False,
                                    antialias=True).movedim(1, -1)
+        result = result[:, top:top + b - y, left:left + r - x]
         keep = stitch["edit"]
         alpha = keep.astype(np.float32)
         if feather_px:
