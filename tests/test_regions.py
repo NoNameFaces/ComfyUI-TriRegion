@@ -137,10 +137,82 @@ class RegionTest(unittest.TestCase):
     def test_input_alias_and_errors(self):
         self.obj["name"] = r"folder\a.png [input]"
         r.read_regions(json.dumps(self.obj), "folder/a.png", (80, 60))
-        for update, reason in [({"v": 3}, "版本"), ({"name": "new/a.png"}, "文件"),
+        for update, reason in [({"v": 4}, "版本"), ({"name": "new/a.png"}, "文件"),
                                ({"size": [80, 61]}, "尺寸")]:
             with self.assertRaisesRegex(ValueError, reason):
                 r.read_regions(json.dumps({**self.obj, **update}), "folder/a.png", (80, 60))
+
+    def test_canvas_and_fill(self):
+        blue = np.zeros_like(self.ctx)
+        blue[5:55, 10:70] = True
+        blue[25:27, 37:39] = False
+        self.obj.update(v=3, blue=png(blue), canvas=[105, 93], fill="#0AC0FF")
+        im, guide, mask, ctx, text, plan, w, h = self.prepare()
+        self.assertEqual((w, h), (105, 93))
+        self.assertEqual(plan["pad"], (21, 22, 43, 45))
+        expected = np.full((93, 105, 3), 255, np.uint8)
+        local = self.base.copy()
+        local[~blue] = 255
+        local[blue & self.expected] = (10, 192, 255)
+        expected[21:71, 22:82] = local[5:55, 10:70]
+        self.assertTrue(torch.equal(im[0], torch.from_numpy(expected).float()/255))
+        self.assertIn("占位", text)
+        self.assertTrue(torch.equal(guide[ctx == 0], im[ctx == 0]))
+        self.assertTrue(np.array_equal(np.array(plan["base"]), self.base))
+        self.assertTrue(np.array_equal(mask[0, 21:71, 22:82], (blue & self.expected)[5:55, 10:70]))
+        restored, = r.TriRegionPaste().paste(plan, 1-im)
+        dest = torch.from_numpy(self.base).float()/255
+        dest[blue & self.expected] = 1 - torch.tensor([10, 192, 255]).float()/255
+        self.assertTrue(torch.equal(restored[0], dest))
+
+    def test_canvas_clamp_and_validation(self):
+        self.obj.update(v=3, blue=png(np.ones_like(self.ctx)), canvas=[12, 99])
+        self.assertEqual(self.prepare()[-2:], (80, 99))
+        self.obj.update(square=True)
+        self.assertEqual(self.prepare()[-2:], (99, 99))
+        for target in ([8000,8000], [0,1], [1.1,2], [-3,10], [20], "bad"):
+            self.obj.update(canvas=target)
+            with self.assertRaises(ValueError):
+                self.prepare()
+        self.obj.update(canvas=None, fill="blue")
+        with self.assertRaises(ValueError):
+            self.prepare()
+
+    def test_feather_distance(self):
+        keep = np.ones((65, 67), dtype=bool)
+        keep[30:34, 30:34] = False
+        for curve in ("平滑", "线性", "余弦"):
+            a = r.feather_alpha(keep, 8, curve)
+            self.assertEqual(a[30, 30], 0)
+            self.assertGreater(a[30, 29], 0)
+            self.assertAlmostEqual(a[30, 29], a[0, 24])
+            self.assertTrue((np.diff(a[:9, 24]) > 0).all())
+            self.assertEqual(a[9, 24], 1)
+            self.assertTrue(np.all(a[~keep] == 0))
+        self.assertEqual(r.feather_alpha(keep[:1], 128).max(), 1)
+
+    def test_feather_preview_and_stitch_agree(self):
+        from types import SimpleNamespace
+        previews = []
+        def ui(images):
+            previews.append(images)
+            return {"ui": {"images": []}}
+        fake_nodes = SimpleNamespace(PreviewImage=lambda: SimpleNamespace(save_images=ui))
+        crop, *_, plan, width, height = self.prepare()
+        src = torch.from_numpy(self.base).float()/255
+        with patch.dict(sys.modules, {"nodes": fake_nodes}):
+            for view in ("左硬边 · 右羽化", "局部效果", "局部遮罩", "整图效果"):
+                debug = r.TriRegionFeather().preview(plan, 6, "线性", view, 1-crop)
+                tuned, preview, mask = debug["result"]
+                actual, = r.TriRegionPaste().paste(tuned, 1-crop, 0)
+                self.assertTrue(torch.equal(actual, preview))
+                self.assertTrue(torch.equal(preview[0, ~self.expected], src[~self.expected]))
+                self.assertTrue(torch.all(mask[0, ~self.expected] == 0))
+                self.assertTrue(torch.any((mask > 0) & (mask < 1)))
+            self.assertNotIn("alpha", plan)
+            self.assertEqual(len(previews), 4)
+            fake = r.TriRegionFeather().preview(plan)["result"][1]
+            self.assertEqual(fake.shape, (1, 60, 80, 3))
 
     def test_reject_invalid(self):
         for update in ({'box': [-1, 2, 60, 58]}, {'name': 'other.png'},

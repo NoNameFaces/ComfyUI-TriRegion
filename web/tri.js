@@ -39,6 +39,14 @@ hr{height:21px;border:0;border-left:1px solid #424958;margin:0 3px}
 canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none;outline:none}
 #notice{position:absolute;bottom:18px;left:50%;transform:translateX(-50%);background:#36252a;color:#ffd5db;border:1px solid #955465;border-radius:9px;padding:9px 16px;pointer-events:none}
 #notice:empty{display:none}
+#settings{display:flex;gap:10px;align-items:center;padding:7px 18px 10px;flex-wrap:wrap;font-size:13px}
+#settings button{padding:5px 10px}
+#settings input[type=number]{font:14px monospace;color:#edf4ff;background:#10151e;width:84px;border:1px solid #3d4a5e;border-radius:6px;padding:5px 7px}
+#settings input:focus{outline:1px solid #67a6f0}
+#swatch{display:inline-block;width:18px;height:18px;border-radius:5px;border:1px solid #ffffff66}
+#hex{font:13px monospace;color:#d3deeb}
+#fillbar{margin-left:auto}
+#pick{color:#ff9da8}
 #square{width:auto;margin:0 4px 0 0}label{display:flex;align-items:center;white-space:nowrap;color:#c1cddd}input{accent-color:#86bbff;width:90px}
 #px,#zoom,#info{font-variant-numeric:tabular-nums}
 #zoom{min-width:55px;text-align:center}
@@ -80,8 +88,18 @@ footer button{padding:4px 9px}
 <button id="view" title="V · 切换原图和叠加显示">看原图</button>
 </div>
 </div>
+<div id="settings">
+<strong style="font-size:13px;color:#88bdff">送图画布</strong>
+<div class="row"><label>宽&nbsp;<input type="number" id="cw" min="1" step="1" placeholder="自动"></label>×
+<label>高&nbsp;<input type="number" id="ch" min="1" step="1" placeholder="自动"></label></div>
+<label title="按较长的一边补成正方形"><input type="checkbox" id="square">1:1 补白</label>
+<button id="autoSize" title="取消自定义尺寸和正方形补白">贴合蓝区</button>
+<button id="minSize" title="按当前比例扩至至少 100 万像素，宽高向上取偶数">补至 1 MP</button>
+<div id="fillbar" class="row" hidden><button id="pick" title="在原图上单击取色，填充送图的红色选区">取色填充</button>
+<span id="swatch"></span><span id="hex">未填色</span><button id="noFill">取消填色</button></div>
+</div>
 <div id="stage"><canvas tabindex="0"></canvas><div id="notice" role="status"></div></div>
-<footer><label title="按长边补成正方形，短边两侧填白"><input type="checkbox" id="square">1:1 补白</label><button id="proof" title="检查实际送出的主图，隐藏所有彩色标记">预览送图</button><span id="info"></span><hr><span id="hint"></span><span class="gap"></span>
+<footer><button id="proof" title="检查实际送出的主图，隐藏所有彩色标记">预览送图</button><span id="info"></span><hr><span id="hint"></span><span class="gap"></span>
 <button id="minus">−</button><span id="zoom"></span><button id="plus">＋</button><button id="fit">适应画布</button></footer>
 </dialog>`;
 
@@ -105,13 +123,18 @@ const dims = ([x, y, r, b]) => [x, y, r - x, b - y];
 
 // The modal and the node use the same image-space overlay. No base image or
 // composite preview is written to the workflow, the input file or the API.
-function outputSize(bounds, square) {
-  const [, , w, h] = dims(bounds);
+function outputSize(bounds, square, target) {
+  let [, , w, h] = dims(bounds);
+  if (!w || !h) return [0, 0];
+  if (target) {
+    w = Math.max(w, target[0]);
+    h = Math.max(h, target[1]);
+  }
   return square ? [Math.max(w, h), Math.max(w, h)] : [w, h];
 }
 function loadLayers(saved) {
   return Promise.all([
-    saved.v === 2 ? loadImage(saved.blue) : null,
+    saved.v >= 2 ? loadImage(saved.blue) : null,
     loadImage(saved.context),
     loadImage(saved.edit),
   ]);
@@ -130,6 +153,29 @@ function whiten(g, bounds, blue) {
   g.fillStyle = "#fff";
   g.fillRect(...dims(bounds));
   g.restore();
+}
+// Recolor a copy at display resolution. Never paint onto the editable mask.
+function paintFill(g, mask, color, outline = false) {
+  if (!color) return;
+  const layer = document.createElement("canvas");
+  layer.width = g.canvas.width;
+  layer.height = g.canvas.height;
+  const c = layer.getContext("2d");
+  c.setTransform(g.getTransform());
+  c.drawImage(mask, 0, 0);
+  c.resetTransform();
+  c.globalCompositeOperation = "source-in";
+  c.fillStyle = color;
+  c.fillRect(0, 0, layer.width, layer.height);
+  g.save();
+  g.resetTransform();
+  if (outline) {
+    g.shadowColor = colors[2];
+    g.shadowBlur = 5;
+  }
+  g.drawImage(layer, 0, 0);
+  g.restore();
+  layer.width = 0;
 }
 function paintOverlay(g, W, H, bounds, blue, contextImage, editImage, lineWidth, tint = false) {
   const [x, y, w, h] = dims(bounds);
@@ -214,8 +260,14 @@ function installPreview(node, file, state) {
       ctx.drawImage(img, 0, 0);
       if (valid) {
         paintOverlay(ctx, W, H, saved.box, ...layers, Math.max(2 / ratio, Math.max(W, H) / 300));
-        const [w, h] = outputSize(saved.box, saved.square);
-        caption.textContent = "送图 " + w + " × " + h + "  ·  蓝外补白  /  绿：参考  /  红：编辑";
+        paintFill(ctx, layers[2], saved.fill, true);
+        const [w, h] = outputSize(saved.box, saved.square, saved.canvas);
+        caption.textContent =
+          "送图 " +
+          w +
+          " × " +
+          h +
+          (saved.fill ? "  ·  红区填色 " + saved.fill : "  ·  蓝外补白  /  绿：参考  /  红：编辑");
       } else
         caption.textContent = W + " × " + H + "  ·  " + (raw ? "底图已改变，请重新框选" : "尚未框选");
       node.setDirtyCanvas(true, true);
@@ -270,7 +322,7 @@ function sourceURL(name) {
 function matches(saved, name, W, H) {
   return (
     (saved?.v === 1 ||
-      (saved?.v === 2 &&
+      ([2, 3].includes(saved?.v) &&
         typeof saved.blue === "string" &&
         saved.blue.startsWith("data:image/png;base64,"))) &&
     inputName(saved.name) === inputName(name) &&
@@ -323,7 +375,36 @@ async function edit(name, json, done) {
   }
   let solid = false,
     proof = false;
-  $("#square").checked = !!(initial && saved.v === 2 && saved.square);
+  $("#square").checked = !!(initial && saved.v >= 2 && saved.square);
+  const sample = document.createElement("canvas");
+  sample.width = sample.height = 1;
+  const pixel = sample.getContext("2d", { willReadFrequently: true });
+  let target = null,
+    fill = null,
+    picking = false,
+    frame = null,
+    resizing = null;
+  const sizeOf = (bounds) => outputSize(bounds, $("#square").checked, target);
+  function swatch(color) {
+    $("#swatch").style.background = color || "transparent";
+    $("#hex").textContent = color || "未填色";
+  }
+  function sampleColor(e) {
+    const r = canvas.getBoundingClientRect();
+    const x = Math.floor((e.clientX - r.left - ox) / scale),
+      y = Math.floor((e.clientY - r.top - oy) / scale);
+    if (x < 0 || y < 0 || x >= W || y >= H) return null;
+    pixel.clearRect(0, 0, 1, 1);
+    pixel.drawImage(img, x, y, 1, 1, 0, 0, 1, 1);
+    return (
+      "#" +
+      Array.from(pixel.getImageData(0, 0, 1, 1).data.slice(0, 3), (v) =>
+        v.toString(16).padStart(2, "0"),
+      )
+        .join("")
+        .toUpperCase()
+    );
+  }
   let box,
     layer = initial ? 2 : 0,
     tool = "lasso",
@@ -343,6 +424,9 @@ async function edit(name, json, done) {
   const history = [],
     future = [];
   function reset() {
+    target = initial ? (saved.canvas ?? null) : null;
+    fill = initial ? (saved.fill ?? null) : null;
+    $("#square").checked = !!(initial && saved.square);
     for (const i of [0, 1, 2]) {
       const c = masks[i];
       c.clearRect(0, 0, W, H);
@@ -432,6 +516,15 @@ async function edit(name, json, done) {
   }
   // Keep child pixels clipped even if a parent is shrunk and expanded later.
   function apply(q) {
+    if (q.tool === "fill") {
+      fill = q.color;
+      return;
+    }
+    if (q.tool === "frame") {
+      target = q.target;
+      $("#square").checked = q.square;
+      return;
+    }
     const c = masks[q.layer];
     c.save();
     if (q.op === "set" || q.tool === "clear") c.clearRect(0, 0, W, H);
@@ -500,22 +593,41 @@ async function edit(name, json, done) {
     $("#undo").disabled = !history.length && !poly;
     $("#redo").disabled = !future.length;
     $("#view").textContent = origin ? "看选区" : "看原图";
-    const [w, h] = outputSize(box, $("#square").checked);
+    const [w, h] = sizeOf(box);
+    $("#fillbar").hidden = layer !== 2;
+    $("#noFill").disabled = !fill;
+    $("#pick").textContent = picking ? "取消取色" : "取色填充";
+    $("#pick").classList.toggle("on", picking);
+    swatch(fill);
+    for (const [i, id] of ["#cw", "#ch"].entries()) {
+      const input = $(id);
+      input.disabled = !w;
+      input.min = dims(box)[2 + i] || 1;
+      input.value = w ? [w, h][i] : "";
+      input.title = "送图像素数，最小为蓝区尺寸 " + dims(box)[2] + " × " + dims(box)[3];
+    }
+    $("#autoSize").disabled = !target && !$("#square").checked;
+    $("#minSize").disabled = !w;
+    $("#info").style.color = w * h > 36000000 ? "#ff7589" : "";
+    canvas.style.cursor = picking ? "copy" : "crosshair";
     $("#info").textContent = w ? "送图 " + w + " × " + h : "蓝区为空";
     if (!w) proof = false;
     $("#proof").disabled = !w;
     $("#proof").classList.toggle("on", proof);
     $("#proof").textContent = proof ? "返回编辑" : "预览送图";
-    $("#hint").textContent = proof
-      ? "仅预览 API 主图 · 点击画面返回"
-      : tool === "poly"
-        ? "逐点单击，双击或 Enter 闭合 · Esc 取消"
-        : !layer
-          ? "圈内保留，圈外填白 · Shift 加选 · Alt 减选 · I 反选"
-          : "Shift 加选 · Alt 减选 · I 反选 · 空格拖动 · 滚轮缩放";
+    $("#hint").textContent = picking
+      ? "点击原图取色并填充红区 · Esc 取消"
+      : proof
+        ? "拖角调整白边 · 点击画面返回"
+        : tool === "poly"
+          ? "逐点单击，双击或 Enter 闭合 · Esc 取消"
+          : !layer
+            ? "圈内保留，圈外填白 · Shift 加选 · Alt 减选 · I 反选"
+            : "Shift 加选 · Alt 减选 · I 反选 · 空格拖动 · 滚轮缩放";
     render();
   }
   function changeLayer(i) {
+    picking = false;
     if (i > 0 && !hasMask(0)) return notify("请先画蓝色送图范围，或点击整张送图。");
     if (i === 2 && !hasMask(1)) return notify("请先在绿色上下文层画出参考范围。");
     poly = drag = null;
@@ -527,6 +639,7 @@ async function edit(name, json, done) {
     sync();
   }
   function changeTool(t) {
+    picking = false;
     proof = false;
     poly = drag = null;
     tool = t;
@@ -550,19 +663,40 @@ async function edit(name, json, done) {
     g.clearRect(0, 0, vw, vh);
     if (proof) {
       const [x, y, w, h] = dims(box),
-        [ow, oh] = outputSize(box, $("#square").checked);
-      const ratio = Math.min((vw - 44) / ow, (vh - 42) / oh);
+        [ow, oh] = resizing?.size || sizeOf(box);
+      const ratio = resizing?.ratio || Math.min((vw - 80) / ow, (vh - 80) / oh);
+      frame = {
+        ratio,
+        corners: handles([
+          (vw - ow * ratio) / 2,
+          (vh - oh * ratio) / 2,
+          (vw + ow * ratio) / 2,
+          (vh + oh * ratio) / 2,
+        ]),
+      };
       const dx = Math.floor((ow - w) / 2),
         dy = Math.floor((oh - h) / 2);
       g.save();
       g.translate((vw - ow * ratio) / 2, (vh - oh * ratio) / 2);
       g.scale(ratio, ratio);
-      g.fillStyle = "#fff";
-      g.fillRect(0, 0, ow, oh);
       g.translate(dx - x, dy - y);
+      // Mask first so fractional zoom does not leave a seam at the tight box.
       g.drawImage(img, x, y, w, h, x, y, w, h);
-      whiten(g, box, masks[0].canvas);
+      g.globalCompositeOperation = "destination-in";
+      g.drawImage(masks[0].canvas, 0, 0);
+      g.globalCompositeOperation = "destination-over";
+      g.fillStyle = "#fff";
+      g.fillRect(x - dx, y - dy, ow, oh);
+      g.globalCompositeOperation = "source-over";
+      paintFill(g, masks[2].canvas, fill);
       g.restore();
+      g.fillStyle = "#6cafff";
+      g.strokeStyle = "#162944";
+      g.lineWidth = 1.5;
+      for (const [cx, cy] of frame.corners) {
+        g.fillRect(cx - 5, cy - 5, 10, 10);
+        g.strokeRect(cx - 5, cy - 5, 10, 10);
+      }
       $("#zoom").textContent = Math.round(ratio * 100) + "%";
       return;
     }
@@ -570,7 +704,7 @@ async function edit(name, json, done) {
     g.scale(scale, scale);
     g.drawImage(img, 0, 0);
     $("#zoom").textContent = Math.round(scale * 100) + "%";
-    if (origin) return;
+    if (origin || picking) return;
     const cur = drag?.box || box;
     const [x, y, w, h] = dims(cur);
     paintOverlay(
@@ -584,6 +718,7 @@ async function edit(name, json, done) {
       2 / scale,
       !layer,
     );
+    if (!drag?.box) paintFill(g, masks[2].canvas, fill, true);
     g.fillStyle = colors[0];
     if (!layer && solid && tool === "rect" && op === "set")
       for (const [a, b] of handles(cur)) g.fillRect(a - 4 / scale, b - 4 / scale, 8 / scale, 8 / scale);
@@ -660,8 +795,13 @@ async function edit(name, json, done) {
     sync();
   };
   canvas.onpointerdown = (e) => {
-    if (drag || e.button === 2) return;
+    if (drag || resizing || e.button === 2) return;
     if (proof) {
+      if (frame?.corners.some(([cx, cy]) => Math.hypot(cx - e.offsetX, cy - e.offsetY) < 15)) {
+        canvas.setPointerCapture(e.pointerId);
+        resizing = { ratio: frame.ratio, size: sizeOf(box) };
+        return;
+      }
       proof = false;
       sync();
       return;
@@ -672,6 +812,13 @@ async function edit(name, json, done) {
     hover = p;
     if (e.button === 1 || space) {
       drag = { pan: true, x: e.clientX - ox, y: e.clientY - oy };
+      return;
+    }
+    if (picking) {
+      const color = sampleColor(e);
+      if (!color) return notify("请点击图片内的像素。");
+      picking = false;
+      commit({ tool: "fill", color });
       return;
     }
     origin = false;
@@ -708,6 +855,27 @@ async function edit(name, json, done) {
     sync();
   };
   function update(e) {
+    if (resizing) {
+      const w = Math.round((2 * Math.abs(e.offsetX - vw / 2)) / resizing.ratio);
+      const h = Math.round((2 * Math.abs(e.offsetY - vh / 2)) / resizing.ratio);
+      resizing.size = outputSize(box, $("#square").checked, [w, h]);
+      [$("#cw").value, $("#ch").value] = resizing.size;
+      $("#info").textContent = "送图 " + resizing.size.join(" × ");
+      render();
+      return;
+    }
+    if (proof) {
+      canvas.style.cursor = frame?.corners.some(
+        ([x, y]) => Math.hypot(x - e.offsetX, y - e.offsetY) < 15,
+      )
+        ? "move"
+        : "pointer";
+      return;
+    }
+    if (picking && !drag) {
+      swatch(sampleColor(e));
+      return;
+    }
     const p = pos(e);
     hover = p;
     if (drag?.pan) {
@@ -724,13 +892,19 @@ async function edit(name, json, done) {
       if (list.at(-1).join() !== p.join()) list.push(p);
     }
     if (drag?.box) {
-      const [w, h] = outputSize(drag.box, $("#square").checked);
+      const [w, h] = sizeOf(drag.box);
       $("#info").textContent = "送图 " + w + " × " + h;
     }
     if (drag || poly || tool === "brush" || tool === "erase") render();
   }
   canvas.onpointermove = update;
   canvas.onpointerup = (e) => {
+    if (resizing) {
+      const next = resizing.size;
+      resizing = null;
+      setFrame(next);
+      return;
+    }
     if (!drag) return;
     update(e);
     const q = drag;
@@ -749,6 +923,7 @@ async function edit(name, json, done) {
     commit(q);
   };
   canvas.onpointercancel = () => {
+    resizing = null;
     drag = null;
     sync();
   };
@@ -792,12 +967,61 @@ async function edit(name, json, done) {
   $("#plus").onclick = () => zoom(1.25);
   $("#proof").onclick = () => {
     if (poly) return notify("请先闭合多边形。");
+    picking = false;
     proof = !proof;
     origin = false;
     sync();
   };
-  $("#square").onchange = sync;
+  function setFrame(next, square = $("#square").checked) {
+    const [w, h] = outputSize(box, square, next);
+    if (w * h > 36000000) {
+      sync();
+      return notify("画布超过 3600 万像素，请减小尺寸。");
+    }
+    commit({ tool: "frame", target: next, square });
+  }
+  $("#square").onchange = () => {
+    const next = $("#square").checked;
+    $("#square").checked = !next;
+    setFrame(target, next);
+  };
+  for (const [i, id] of ["#cw", "#ch"].entries()) {
+    const input = $(id);
+    input.onchange = () => {
+      const value = input.valueAsNumber;
+      if (!Number.isSafeInteger(value) || value < 1) {
+        sync();
+        return notify("请输入正整数。");
+      }
+      const next = sizeOf(box);
+      if (value < +input.min) notify("画布不能裁掉蓝区，已保留完整范围。");
+      next[i] = value;
+      if ($("#square").checked) next[1 - i] = value;
+      setFrame(outputSize(box, $("#square").checked, next));
+    };
+  }
+  $("#autoSize").onclick = () => setFrame(null, false);
+  $("#minSize").onclick = () => {
+    const [w, h] = sizeOf(box);
+    const k = Math.max(1, Math.sqrt(1000000 / (w * h)));
+    setFrame([w, h].map((n) => 2 * Math.ceil((n * k) / 2)));
+    picking = false;
+    proof = true;
+    sync();
+  };
+  $("#pick").onclick = () => {
+    if (poly || drag) return notify("请先完成当前绘制。");
+    if (!hasMask(2)) return notify("请先圈选红色编辑区。");
+    picking = !picking;
+    proof = origin = false;
+    sync();
+  };
+  $("#noFill").onclick = () => {
+    picking = false;
+    commit({ tool: "fill", color: null });
+  };
   $("#view").onclick = () => {
+    picking = false;
     proof = false;
     origin = !origin;
     sync();
@@ -831,8 +1055,8 @@ async function edit(name, json, done) {
     if (poly) return notify("请先双击或按 Enter 闭合多边形。");
     if (!hasMask(0)) return notify("蓝色送图区为空，请圈选后再保存。");
     const square = $("#square").checked;
-    if (square && outputSize(box, true)[0] > 6000)
-      return notify("补白后图片过大，请关闭 1:1 或缩小蓝区。");
+    const [w, h] = sizeOf(box);
+    if (w * h > 36000000) return notify("画布超过 3600 万像素，请减小尺寸。");
     if (!hasMask(1)) return notify("上下文为空，请在第 2 层框选参考区。");
     if (!hasMask(2)) return notify("编辑区为空，请在绿色范围内圈选需要修改的部分。");
     try {
@@ -841,10 +1065,25 @@ async function edit(name, json, done) {
         edit = masks[2].canvas.toDataURL();
       if ([blue, context, edit].some((s) => s.length > 32000000 || !s.startsWith("data:image/png;")))
         throw Error("遮罩过大，请缩小图片或简化选区。");
-      done(JSON.stringify({ v: 2, name, size: [W, H], box, blue, solid, square, context, edit }), {
-        img,
-        layers: masks.map((c) => c.canvas),
-      });
+      done(
+        JSON.stringify({
+          v: 3,
+          name,
+          size: [W, H],
+          box,
+          blue,
+          solid,
+          square,
+          canvas: target,
+          fill,
+          context,
+          edit,
+        }),
+        {
+          img,
+          layers: masks.map((c) => c.canvas),
+        },
+      );
       close();
     } catch (e) {
       notify(e.message);
@@ -852,6 +1091,7 @@ async function edit(name, json, done) {
   };
   function blur() {
     space = false;
+    resizing = null;
     drag = null;
     render();
   }
@@ -859,12 +1099,32 @@ async function edit(name, json, done) {
     e.stopImmediatePropagation();
     const k = e.key.toLowerCase(),
       ctrl = e.ctrlKey || e.metaKey;
+    if (e.target?.type === "number") {
+      if (e.type === "keydown" && k === "s" && ctrl) {
+        e.preventDefault();
+        canvas.focus();
+        $("#save").click();
+        return;
+      }
+      if (e.type === "keydown" && (k === "escape" || k === "enter")) {
+        e.preventDefault();
+        if (k === "escape") sync();
+        canvas.focus();
+      }
+      return;
+    }
     if (k === " ") space = e.type === "keydown";
     if (e.type === "keyup" || k === "tab") return;
     if (k === "enter" && host.contentDocument.activeElement?.tagName === "BUTTON" && !poly) return;
     e.preventDefault();
     if (e.repeat && !["[", "]", "z"].includes(k)) return;
     if (k === "escape") {
+      if (picking || resizing) {
+        picking = false;
+        resizing = null;
+        sync();
+        return;
+      }
       if (proof) {
         proof = false;
         sync();
@@ -874,7 +1134,7 @@ async function edit(name, json, done) {
         drag = poly = null;
         sync();
       } else cancel();
-    } else if (drag) return;
+    } else if (drag || resizing) return;
     else if (ctrl && k === "s") $("#save").click();
     else if (ctrl && k === "z") e.shiftKey ? redo() : undo();
     else if (ctrl && k === "y") redo();
@@ -911,7 +1171,9 @@ app.registerExtension({
   name: "TriRegion.Editor",
   beforeRegisterNodeDef(_nodeType, data) {
     if (data.name === "TriRegionEditor" && Array.isArray(data.output_name))
-      backendReady = dimensions.every((name, i) => data.output_name[6 + i] === name);
+      backendReady =
+        dimensions.every((name, i) => data.output_name[6 + i] === name) &&
+        (!data.description || data.description.includes("TriRegion 1.3"));
   },
   nodeCreated(node) {
     if (node.comfyClass !== "TriRegionEditor") return;
