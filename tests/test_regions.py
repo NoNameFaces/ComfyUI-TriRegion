@@ -43,7 +43,7 @@ class RegionTest(unittest.TestCase):
                 return r.TriRegionEditor().prepare('a.png', mode, '测试', json.dumps(self.obj))
 
     def test_crop_and_guide(self):
-        crop, guide, edit, ctx, text, plan, width, height = self.prepare()
+        crop, guide, edit, ctx, text, plan, width, height = self.prepare()[:8]
         self.assertEqual((width, height), (60, 50))
         self.assertTrue(np.array_equal(crop[0].numpy(), self.base[5:55, 10:70].astype(np.float32)/255))
         self.assertTrue(torch.equal(crop[ctx == 0], guide[ctx == 0]))
@@ -53,6 +53,15 @@ class RegionTest(unittest.TestCase):
         self.assertIn('图二', text)
         self.assertIn('%', self.prepare(r.SINGLE)[4])
         self.assertEqual('测试', self.prepare(r.RAW)[4])
+
+    def test_full_original_and_red_mask(self):
+        self.obj.update(v=3, blue=png(self.ctx), square=True, canvas=[117,90], fill="#FF0099")
+        data = self.prepare()
+        self.assertEqual(r.TriRegionEditor.RETURN_NAMES[8:],("original_image","full_edit_mask"))
+        self.assertTrue(torch.equal(data[8][0], torch.from_numpy(self.base).float()/255))
+        self.assertTrue(np.array_equal(data[9][0].numpy(), self.expected))
+        self.assertEqual(data[0].shape[1:3], (117,117))
+        self.assertEqual(data[8].shape[1:3], (60,80))
 
     def test_stitch(self):
         plan = self.prepare()[5]
@@ -76,7 +85,7 @@ class RegionTest(unittest.TestCase):
         blue[19:25, 36:40] = False
         # Include two islands and a hole. The cached v1 box is deliberately stale.
         self.obj.update(v=2, blue=png(blue))
-        crop, guide, edit, ctx, text, plan, width, height = self.prepare()
+        crop, guide, edit, ctx, text, plan, width, height = self.prepare()[:8]
         self.assertEqual(plan['box'], (5, 3, 71, 43))
         self.assertEqual((width, height), (66, 40))
         self.assertIs(type(width), int)
@@ -103,7 +112,7 @@ class RegionTest(unittest.TestCase):
                 blue[y:b, x:rgt] = True
                 blue[22:25, 41:47] = False
                 self.obj.update(v=2, blue=png(blue), square=True)
-                crop, guide, edit, ctx, text, plan, width, height = self.prepare(r.SINGLE)
+                crop, guide, edit, ctx, text, plan, width, height = self.prepare(r.SINGLE)[:8]
                 w, h = rgt-x, b-y
                 d = max(w, h)
                 self.assertEqual((width, height), (d, d))
@@ -130,8 +139,8 @@ class RegionTest(unittest.TestCase):
                 self.prepare()
 
     def test_output_order(self):
-        self.assertEqual(r.TriRegionEditor.RETURN_NAMES[5:], ("stitch", "api_width", "api_height"))
-        self.assertEqual(r.TriRegionEditor.RETURN_TYPES[5:], ("TRIREGION", "INT", "INT"))
+        self.assertEqual(r.TriRegionEditor.RETURN_NAMES[5:8], ("stitch", "api_width", "api_height"))
+        self.assertEqual(r.TriRegionEditor.RETURN_TYPES[5:8], ("TRIREGION", "INT", "INT"))
         self.assertEqual(len(self.prepare()), len(r.TriRegionEditor.RETURN_TYPES))
 
     def test_input_alias_and_errors(self):
@@ -147,7 +156,7 @@ class RegionTest(unittest.TestCase):
         blue[5:55, 10:70] = True
         blue[25:27, 37:39] = False
         self.obj.update(v=3, blue=png(blue), canvas=[105, 93], fill="#0AC0FF")
-        im, guide, mask, ctx, text, plan, w, h = self.prepare()
+        im, guide, mask, ctx, text, plan, w, h = self.prepare()[:8]
         self.assertEqual((w, h), (105, 93))
         self.assertEqual(plan["pad"], (21, 22, 43, 45))
         expected = np.full((93, 105, 3), 255, np.uint8)
@@ -167,9 +176,9 @@ class RegionTest(unittest.TestCase):
 
     def test_canvas_clamp_and_validation(self):
         self.obj.update(v=3, blue=png(np.ones_like(self.ctx)), canvas=[12, 99])
-        self.assertEqual(self.prepare()[-2:], (80, 99))
+        self.assertEqual(self.prepare()[6:8], (80, 99))
         self.obj.update(square=True)
-        self.assertEqual(self.prepare()[-2:], (99, 99))
+        self.assertEqual(self.prepare()[6:8], (99, 99))
         for target in ([8000,8000], [0,1], [1.1,2], [-3,10], [20], "bad"):
             self.obj.update(canvas=target)
             with self.assertRaises(ValueError):
@@ -198,7 +207,7 @@ class RegionTest(unittest.TestCase):
             previews.append(images)
             return {"ui": {"images": []}}
         fake_nodes = SimpleNamespace(PreviewImage=lambda: SimpleNamespace(save_images=ui))
-        crop, *_, plan, width, height = self.prepare()
+        crop, *_, plan, width, height = self.prepare()[:8]
         src = torch.from_numpy(self.base).float()/255
         with patch.dict(sys.modules, {"nodes": fake_nodes}):
             for view in ("左硬边 · 右羽化", "局部效果", "局部遮罩", "整图效果"):

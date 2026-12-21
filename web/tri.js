@@ -1,7 +1,8 @@
+import { lastTool, rememberTool } from "./toolPrefs.js";
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
-const dimensions = ["api_width", "api_height"];
+const dimensions = ["api_width", "api_height", "original_image", "full_edit_mask"];
 let backendReady = null;
 const restartHint =
   "TriRegion 后台版本过旧。请先保存工作流，完全退出并重启 ComfyUI，再按 Ctrl + F5 刷新。";
@@ -206,6 +207,144 @@ function paintOverlay(g, W, H, bounds, blue, contextImage, editImage, lineWidth,
   g.restore();
 }
 
+const triWidget=(n,name)=>n?.widgets?.find(w=>w.name===name);
+const triClass=n=>n?.comfyClass||n?.type;
+function upstream(node,port){
+  const slot=node.inputs?.findIndex(i=>i.name===port);
+  return slot>=0 ? node.getInputNode?.(slot) : null;
+}
+function currentImage(node,file){
+  const source=upstream(node,"image_in");
+  if (!source) return file.value;
+  return triClass(source)==="TriRegionRoundInput" ? triWidget(source,"image")?.value : null;
+}
+function addButton(n,label,cb){
+  const w=n.addWidget("button",label,null,cb,{serialize:false});
+  w.serialize=false;
+  return w;
+}
+function loopControls(node){
+  const file=triWidget(node,"image");
+  const enabled=()=>triWidget(node,"loop_enabled")?.value;
+  let pending=false;
+  function history(){
+    const list=node.properties.tri_history;
+    return Array.isArray(list)&&list.at(-1)===file.value ? list : [file.value];
+  }
+  function setBase(path,stack){
+    const g=node.graph;
+    if(!g)return;
+    g.beforeChange?.();
+    node.properties.tri_history=stack;
+    node._triCandidate=null;
+    const choices=file.options?.values;
+    if(Array.isArray(choices)&&!choices.includes(path)) choices.push(path);
+    file.value=path;
+    file.callback?.(path);
+    for(const editor of g._nodes||[]){
+      if(triClass(editor)!=="TriRegionEditor"||upstream(editor,"image_in")!==node)continue;
+      const w=triWidget(editor,"regions");
+      w.value="";w.callback?.("");
+      for(const color of g._nodes||[]){
+        if(triClass(color)!=="TriRegionColor"||upstream(color,"mask")!==editor)continue;
+        const samples=triWidget(color,"samples");
+        if(samples){samples.value="";samples.callback?.("");}
+      }
+      editor._triRefresh?.(true);
+      editor.setDirtyCanvas(true,true);
+    }
+    g.afterChange?.();
+    g.change?.();
+    node.setDirtyCanvas(true,true);
+  }
+  async function adopt(){
+    if(pending)return;
+    if(!enabled())return alert("请打开循环编辑，再运行一次。");
+    const c=node._triCandidate;
+    if(!c||c.base!==file.value)return alert("当前底图还没有可采用的本轮结果，请先运行一次。");
+    const old=history(), graph=node.graph;
+    pending=true;
+    try{
+      const params=new URLSearchParams({type:"temp",filename:c.png.filename,subfolder:c.png.subfolder||""});
+      const r=await api.fetchApi("/view?"+params);
+      if(!r.ok)throw Error("本轮临时图片不可用，请从已保存的成品中重新选择。");
+      const blob=await r.blob();
+      if(blob.type!=="image/png")throw Error("本轮图片不是 PNG，未更换底图。");
+      const body=new FormData();
+      const name="round_"+Date.now()+"_"+Math.random().toString(36).slice(2,10)+".png";
+      body.append("image",blob,name);
+      body.append("type","input");
+      body.append("subfolder","TriRegionRounds");
+      const reply=await api.fetchApi("/upload/image",{method:"POST",body});
+      if(!reply.ok)throw Error("无法保存底图，请检查 ComfyUI 的 input 目录及上传限制。");
+      const saved=await reply.json();
+      if(saved.type!=="input"||saved.subfolder!=="TriRegionRounds"||!saved.name)throw Error("未收到有效的底图路径。");
+      if(!enabled()||node.graph!==graph||file.value!==c.base||node._triCandidate!==c)
+        throw Error("底图或本轮结果已变化，未切换。");
+      const path=saved.subfolder+"/"+saved.name;
+      setBase(path,[...old,path]);
+    }catch(err){alert("TriRegion · "+err.message);}
+    finally{pending=false;}
+  }
+  const take=addButton(node,"采用本轮 → 换底图",adopt);
+  function back(reset){
+    if(pending)return;
+    const list=history();
+    if(list.length<2)return alert("当前已经是最初的底图。");
+    const next=reset?list.slice(0,1):list.slice(0,-1);
+    setBase(next.at(-1),next);
+  }
+  addButton(node,"撤回一轮",()=>back(false));
+  addButton(node,"回到原图",()=>back(true));
+  const before=node.onDrawForeground;
+  node.onDrawForeground=function(ctx){
+    before?.call(this,ctx);
+    const ready=node._triCandidate?.base===file.value;
+    take.label=enabled()?"第 "+history().length+" 轮 · "+(pending?"保存中…":ready?"采用本轮 → 换底图":"等待本轮结果"):"循环关闭 · 单次编辑";
+  };
+  const old=file.callback;
+  file.callback=function(...args){
+    if(node._triCandidate?.base!==file.value)node._triCandidate=null;
+    if(node.properties.tri_history?.at(-1)!==file.value)node.properties.tri_history=[file.value];
+    return old?.apply(this,args);
+  };
+  node.setSize([Math.max(380,node.size[0]),Math.max(285,node.size[1])]);
+}
+function collectResult(n){
+  const prev=n.onExecuted;
+  n.onExecuted=function(msg){
+    prev?.apply(this,arguments);
+    const r=msg?.tri_round?.[0], png=msg?.tri_round_png?.[0], src=upstream(this,"round");
+    if(!src||triClass(src)!=="TriRegionRoundInput"||!r||String(src.id)!==r.source)return;
+    if(r.base!==triWidget(src,"image")?.value)return;
+    src._triCandidate=r.enabled&&png?.type==="temp"?{base:r.base,png}:null;
+    src.setDirtyCanvas(true,true);
+  };
+}
+
+const externalJobs=new Map();
+api.addEventListener("triregion.review_end",({detail})=>{
+  const job=externalJobs.get(detail.token);
+  if(job){job.finished=true;job.close?.();externalJobs.delete(detail.token);}
+});
+api.addEventListener("triregion.review",async({detail})=>{
+  if(!detail?.info?.regions||externalJobs.has(detail.token))return;
+  const {token,info}=detail,job={finished:false};
+  externalJobs.set(token,job);
+  const send=async(action,regions)=>{
+    const r=await api.fetchApi("/triregion/v1/review",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({token,action,regions})});
+    if(!r.ok)throw Error("选区提交失败，任务可能已结束。");
+  };
+  const f=info.file;
+  try{
+    await send("ready");
+    job.url=api.apiURL("/view?"+new URLSearchParams({filename:f.filename,subfolder:f.subfolder||"",type:"temp"}));
+    job.cancel=()=>send("cancel").catch(()=>{});
+    await edit(f.filename,"",async raw=>{await send("regions",raw);},job);
+  }catch(err){job.cancel?.();alert(err.message);}
+});
+
 function installPreview(node, file, state) {
   const wrapper = document.createElement("div");
   wrapper.style.cssText =
@@ -228,14 +367,14 @@ function installPreview(node, file, state) {
     lastFile,
     lastState;
   const refresh = async (force = false, ready = null) => {
-    const name = file.value,
+    const name = currentImage(node,file),
       raw = state.value;
     if (!force && name === lastFile && raw === lastState) return;
     const token = ++revision;
     lastFile = name;
     lastState = raw;
     canvas.width = 1;
-    caption.textContent = name ? "载入预览…" : "请选择图片";
+    caption.textContent = name ? "载入预览…" : "外接图片 · 运行时框选";
     if (!name || typeof name !== "string") return;
     try {
       const img = ready?.img ?? (await loadImage(sourceURL(name)));
@@ -251,7 +390,7 @@ function installPreview(node, file, state) {
       }
       const valid = matches(saved, name, W, H) && saved.box?.length === 4;
       if (valid && !layers) layers = await loadLayers(saved);
-      if (token !== revision || file.value !== name || state.value !== raw) return;
+      if (token !== revision || currentImage(node,file) !== name || state.value !== raw) return;
       const ratio = Math.min(1, 2048 / Math.max(W, H));
       canvas.width = Math.max(1, Math.round(W * ratio));
       canvas.height = Math.max(1, Math.round(H * ratio));
@@ -284,7 +423,7 @@ function installPreview(node, file, state) {
   preview.serialize = false;
   preview.serializeValue = () => undefined;
   node.onDrawBackground = () => {
-    if (file.value !== lastFile || state.value !== lastState) refresh();
+    if (currentImage(node,file) !== lastFile || state.value !== lastState) refresh();
   };
   const oldCallback = file.callback;
   file.callback = function (...args) {
@@ -295,10 +434,12 @@ function installPreview(node, file, state) {
   const oldConfigure = node.onConfigure;
   node.onConfigure = function (...args) {
     const result = oldConfigure?.apply(this, args);
-    // Older workflows may replace the registered outputs with their six saved slots.
-    if (backendReady && this.outputs?.length === 6 && this.outputs[5].name === "stitch") {
-      for (const name of dimensions) this.addOutput(name, "INT");
+    // Older workflows may replace the registered outputs with their saved slots.
+    if (backendReady && this.outputs?.length >= 6 && this.outputs.length < 10 && this.outputs[5].name === "stitch") {
+      for (let i = this.outputs.length - 6; i < dimensions.length; i++)
+        this.addOutput(dimensions[i], ["INT", "INT", "IMAGE", "MASK"][i]);
     }
+    if(backendReady&&!this.inputs?.some(x=>x.name==="image_in"))this.addInput("image_in","IMAGE",{shape:7});
     requestAnimationFrame(() => refresh());
     return result;
   };
@@ -332,8 +473,9 @@ function matches(saved, name, W, H) {
     )
   );
 }
-async function edit(name, json, done) {
-  const img = await loadImage(sourceURL(name));
+async function edit(name, json, done, job=null) {
+  const img = await loadImage(job?.url||sourceURL(name));
+  if(job?.finished)return;
   const W = img.naturalWidth,
     H = img.naturalHeight;
   if (W * H > 36000000) throw Error("请使用不超过 3600 万像素的图片。");
@@ -407,8 +549,8 @@ async function edit(name, json, done) {
   }
   let box,
     layer = initial ? 2 : 0,
-    tool = "lasso",
-    op = "add";
+    tool = lastTool(layer),
+    op = !layer && tool === "rect" ? "set" : "add";
   let vw,
     vh,
     scale = 1,
@@ -634,8 +776,8 @@ async function edit(name, json, done) {
     origin = false;
     layer = i;
     proof = false;
-    tool = "lasso";
-    op = !i && hasMask(0) ? "set" : "add";
+    tool = lastTool(i);
+    op = !i && (hasMask(0) || tool === "rect") ? "set" : "add";
     sync();
   }
   function changeTool(t) {
@@ -643,6 +785,7 @@ async function edit(name, json, done) {
     proof = false;
     poly = drag = null;
     tool = t;
+    rememberTool(layer, t);
     origin = false;
     sync();
   }
@@ -950,7 +1093,6 @@ async function edit(name, json, done) {
       proof = false;
       if (t === "all" && layer) {
         if (!hasMask(layer - 1)) return notify("请先画出上一级选区。");
-        tool = "lasso";
         op = "sub";
         notify("已继承" + (layer === 1 ? "蓝区" : "绿区") + "，圈出想减去的部分即可");
       }
@@ -1027,7 +1169,12 @@ async function edit(name, json, done) {
     sync();
   };
   const observer = new ResizeObserver(fit);
-  function close() {
+  let closed=false;
+  if(job)job.close=()=>close(true);
+  function close(applied=false) {
+    if(closed)return;
+    closed=true;
+    if(job&&!applied&&!job.finished)job.cancel();
     observer.disconnect();
     cancelAnimationFrame(schedule);
     clearTimeout(timer);
@@ -1051,7 +1198,7 @@ async function edit(name, json, done) {
     e.preventDefault();
     cancel();
   };
-  $("#save").onclick = () => {
+  $("#save").onclick = async () => {
     if (poly) return notify("请先双击或按 Enter 闭合多边形。");
     if (!hasMask(0)) return notify("蓝色送图区为空，请圈选后再保存。");
     const square = $("#square").checked;
@@ -1065,7 +1212,7 @@ async function edit(name, json, done) {
         edit = masks[2].canvas.toDataURL();
       if ([blue, context, edit].some((s) => s.length > 32000000 || !s.startsWith("data:image/png;")))
         throw Error("遮罩过大，请缩小图片或简化选区。");
-      done(
+      await done(
         JSON.stringify({
           v: 3,
           name,
@@ -1084,7 +1231,7 @@ async function edit(name, json, done) {
           layers: masks.map((c) => c.canvas),
         },
       );
-      close();
+      close(true);
     } catch (e) {
       notify(e.message);
     }
@@ -1173,9 +1320,11 @@ app.registerExtension({
     if (data.name === "TriRegionEditor" && Array.isArray(data.output_name))
       backendReady =
         dimensions.every((name, i) => data.output_name[6 + i] === name) &&
-        (!data.description || data.description.includes("TriRegion 1.3"));
+        (!data.description || data.description.includes("TriRegion 1.7"));
   },
   nodeCreated(node) {
+    if (node.comfyClass === "TriRegionRoundInput") return loopControls(node);
+    if (node.comfyClass === "TriRegionRoundResult") return collectResult(node);
     if (node.comfyClass !== "TriRegionEditor") return;
     const get = (n) => node.widgets?.find((w) => w.name === n);
     const state = get("regions"),
@@ -1189,12 +1338,12 @@ app.registerExtension({
       null,
       async () => {
         if (backendReady === false) return alert(restartHint);
-        const name = file.value;
-        if (!name || typeof name !== "string") return alert("请先上传或选择一张图片。");
+        const name = currentImage(node,file);
+        if (!name || typeof name !== "string") return alert("普通外接 IMAGE 请点击运行，图片就绪后自动打开编辑器。使用循环入口时请先选图。");
         try {
           await edit(name, state.value, (raw, ready) => {
             if (!node.graph) throw Error("工作流发生变化，请重新打开编辑器。");
-            if (file.value !== name) throw Error("底图已改变，请重新打开编辑器。");
+            if (currentImage(node,file) !== name) throw Error("底图已改变，请重新打开编辑器。");
             node.graph?.beforeChange?.();
             state.value = raw;
             state.callback?.(raw);
@@ -1209,7 +1358,9 @@ app.registerExtension({
       { serialize: false },
     );
     btn.serialize = false;
+    file.label="本地底图（仅未接线时）";
     const refresh = installPreview(node, file, state);
+    node._triRefresh=refresh;
     node.setSize([Math.max(node.size[0], 350), Math.max(node.size[1], 500)]);
   },
 });

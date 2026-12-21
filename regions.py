@@ -29,9 +29,12 @@ def image_path(name):
 def input_files():
     import folder_paths
     root = folder_paths.get_input_directory()
+    rounds = Path(root) / "TriRegionRounds"
+    saved = [f"TriRegionRounds/{item.name}" for item in rounds.glob("*.png")
+             if item.is_file() and not item.is_symlink()] if rounds.is_dir() and not rounds.is_symlink() else []
     return sorted(f for f in os.listdir(root)
                   if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp"))
-                  and os.path.isfile(os.path.join(root, f)))
+                  and os.path.isfile(os.path.join(root, f))) + sorted(saved)
 
 
 def decode_mask(url, size, box):
@@ -154,10 +157,10 @@ def make_prompt(mode, prompt, ctx, edit, white=False, filled=False):
 class TriRegionEditor:
     CATEGORY = "image/TriRegion"
     FUNCTION = "prepare"
-    RETURN_TYPES = ("IMAGE", "IMAGE", "MASK", "MASK", "STRING", "TRIREGION", "INT", "INT")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MASK", "MASK", "STRING", "TRIREGION", "INT", "INT", "IMAGE", "MASK")
     RETURN_NAMES = ("api_image", "guide_image", "edit_mask", "context_mask", "api_prompt", "stitch",
-                    "api_width", "api_height")
-    DESCRIPTION = "TriRegion 1.3 · 先选择图片，再打开编辑器。仅保留蓝色选区内的原图，选区外补白。双图模式请另接 guide_image。api_width 和 api_height 为实际送图宽高。"
+                    "api_width", "api_height", "original_image", "full_edit_mask")
+    DESCRIPTION = "TriRegion 1.7 · 先选择图片，再打开编辑器。仅保留蓝色选区内的原图，选区外补白。双图模式请另接 guide_image。api_width 和 api_height 为实际送图宽高。original_image 为未裁切原图，full_edit_mask 为整图红区。"
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -166,23 +169,44 @@ class TriRegionEditor:
             "mode": ([DUAL, SINGLE, RAW],),
             "prompt": ("STRING", {"multiline": True, "default": "", "dynamicPrompts": False}),
             "regions": ("STRING", {"default": "", "multiline": False, "dynamicPrompts": False}),
-        }}
+        }, "optional":{"image_in":("IMAGE",)}, "hidden":{"unique_id":"UNIQUE_ID"}}
 
     @classmethod
     def VALIDATE_INPUTS(cls, image):
-        image_path(image)
-        return True
+        # Connected editors can use their upstream image even with a missing legacy filename.
+        return True if isinstance(image, str) else "图片名无效"
 
     @classmethod
     def IS_CHANGED(cls, image, **kwargs):
-        s = image_path(image).stat()
+        try:
+            s = image_path(image).stat()
+        except (ValueError, OSError):
+            return "external"
         return (s.st_mtime_ns, s.st_size)
 
-    def prepare(self, image, mode, prompt, regions):
-        with Image.open(image_path(image)) as raw:
-            if raw.width * raw.height > LIMIT or getattr(raw, "is_animated", False):
-                raise ValueError("仅支持 3600 万像素以内的静态图片。")
-            base = ImageOps.exif_transpose(raw).convert("RGB")
+    def prepare(self, image, mode, prompt, regions, image_in=None, unique_id=None):
+        if image_in is None:
+            with Image.open(image_path(image)) as raw:
+                if raw.width * raw.height > LIMIT or getattr(raw, "is_animated", False):
+                    raise ValueError("仅支持 3600 万像素以内的静态图片。")
+                base = ImageOps.exif_transpose(raw).convert("RGB")
+        else:
+            if (image_in.ndim != 4 or image_in.shape[0] != 1 or image_in.shape[-1] not in (3,4)
+                    or image_in.shape[1]*image_in.shape[2] > LIMIT):
+                raise ValueError("image_in 只接受 3600 万像素以内的单张 RGB 或 RGBA 图片。")
+            rgb = image_in[...,:3].detach().cpu().float().clamp(0,1)
+            base = Image.fromarray((rgb[0]*255).round().byte().numpy())
+            name = getattr(image_in, "_tri_source", None)
+            if name:
+                image = name
+            else:
+                # Arbitrary connected images only exist after upstream computation.
+                from .review import wait_for_edit
+                from nodes import PreviewImage
+                file = PreviewImage().save_images((rgb*255).round()/255)["ui"]["images"][0]
+                image = file["filename"]
+                reply = wait_for_edit({"regions":True, "file":file}, unique_id, {})
+                regions = reply["regions"]
         box, blue, ctx, edit, square, target, fill = read_regions(regions, image, base.size)
         h, w = blue.shape
         ow, oh = canvas_size(w, h, square, target)
@@ -204,10 +228,14 @@ class TriRegionEditor:
         crop = pixels.astype(np.float32) / 255.0
         guide = guide_image(crop, ctx, edit)
         white = bool(dh or dw or not blue.all())
+        original = torch.from_numpy(np.array(base, dtype=np.float32) / 255.0)[None]
+        full_mask = torch.zeros((1, base.height, base.width), dtype=torch.float32)
+        x, y, r, b = box
+        full_mask[0, y:b, x:r] = torch.from_numpy(plan["edit"])
         return (torch.from_numpy(crop)[None], torch.from_numpy(guide)[None],
                 torch.from_numpy(edit.astype(np.float32))[None],
                 torch.from_numpy(ctx.astype(np.float32))[None],
-                make_prompt(mode, prompt, ctx, edit, white, color is not None), plan, ow, oh)
+                make_prompt(mode, prompt, ctx, edit, white, color is not None), plan, ow, oh, original, full_mask)
 
 
 def feather_alpha(keep, radius, curve="平滑"):

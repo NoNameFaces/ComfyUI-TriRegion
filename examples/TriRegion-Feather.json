@@ -13,7 +13,7 @@
       ],
       "size": [
         390,
-        625
+        667
       ],
       "flags": {},
       "order": 0,
@@ -129,6 +129,16 @@
         {
           "name": "api_height",
           "type": "INT",
+          "links": []
+        },
+        {
+          "name": "original_image",
+          "type": "IMAGE",
+          "links": []
+        },
+        {
+          "name": "full_edit_mask",
+          "type": "MASK",
           "links": []
         }
       ],
