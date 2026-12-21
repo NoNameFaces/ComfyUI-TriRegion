@@ -248,7 +248,7 @@ class TriRegionSkinMatch:
 
     @classmethod
     def _snapshot(cls, workflow, unique_id, inputs):
-        expected = "TriRegionColor" if cls.INDEPENDENT else "TriRegionSkinMatch"
+        expected = cls.__name__
         names = (
             ["review", "source", "scope", *gate.NAMES, "samples"]
             if cls.INDEPENDENT

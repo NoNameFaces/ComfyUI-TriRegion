@@ -471,7 +471,7 @@ api.addEventListener("triregion.review", async ({ detail }) => {
       !job.info.workflowId ||
       !app.graph?.id ||
       app.graph.id === job.info.workflowId;
-    const node = sameGraph && live?.comfyClass === expected ? live : null;
+    const node = sameGraph && (live?.comfyClass === expected || (job.info.independent && live?.comfyClass==="TriRegionBranchColor")) ? live : null;
     const read = (k) => ({
       value: k === "samples" ? job.info.samples : job.settings[k],
     });
@@ -488,7 +488,7 @@ api.addEventListener("triregion.review", async ({ detail }) => {
 app.registerExtension({
   name: "TriRegion.SkinMatch",
   nodeCreated(node) {
-    if (!["TriRegionSkinMatch", "TriRegionColor"].includes(node.comfyClass))
+    if (!["TriRegionSkinMatch", "TriRegionColor", "TriRegionBranchColor"].includes(node.comfyClass))
       return;
     const get = (name) => node.widgets?.find((w) => w.name === name);
     const state = get("samples");
@@ -559,7 +559,7 @@ app.registerExtension({
     reset.serialize = false;
     const inherit = node.addWidget(
       "button",
-      node.comfyClass === "TriRegionColor" ? "恢复初始范围" : "恢复整个红区",
+      node.comfyClass !== "TriRegionSkinMatch" ? "恢复初始范围" : "恢复整个红区",
       null,
       () => {
         node.graph?.beforeChange?.();

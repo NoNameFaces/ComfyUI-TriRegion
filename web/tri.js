@@ -66,7 +66,7 @@ footer button{padding:4px 9px}
 <button style="--color:#ff7789" data-layer="2"><b>03</b>编辑区</button>
 </div>
 <span class="gap"></span><small id="file"></small>
-<button id="cancel">取消</button><button id="save">保存选区</button>
+<button id="cancel">取消</button><button id="clearAll" style="color:#ffadb6" title="同时清除蓝、绿、红遮罩，可撤销">清空所有遮罩</button><button id="save">保存选区</button>
 </header>
 <div class="bar">
 <div id="tools" class="row">
@@ -275,6 +275,7 @@ function installCompare(node){
   node.onExecuted=async function(msg){
     prev?.apply(this,arguments);
     const pair=msg?.tri_compare?.[0];
+    if(pair?.inactive){reset();label.textContent="当前模式不使用局部对比";return;}
     if(!matchesRound(node,pair))return;
     reset();
     const id=version;
@@ -317,7 +318,7 @@ function invalidateRound(source,clearRegions=true){
   }
   for(const n of nodes){
     if(triClass(n)==="TriRegionRoundCompare"&&upstream(n,"round")===source)n._triClear?.();
-    if(triClass(n)==="TriRegionColor"&&["mask","reference"].some(p=>editors.includes(upstream(n,p)))){
+    if(["TriRegionColor","TriRegionBranchColor"].includes(triClass(n))&&["mask","reference"].some(p=>editors.includes(upstream(n,p)))){
       const samples=triWidget(n,"samples");
       if(samples&&clearRegions){samples.value="";samples.callback?.("");}
       n._triClear?.();
@@ -451,12 +452,28 @@ api.addEventListener("triregion.review",async({detail})=>{
 
 function installPreview(node, file, state) {
   const wrapper = document.createElement("div");
-  wrapper.style.cssText =
-    "width:100%;height:100%;display:grid;grid-template-rows:minmax(0,1fr) 18px;overflow:hidden;color:#abb7ca;text-align:center;font:12px/18px sans-serif;";
-  const canvas = document.createElement("canvas");
-  canvas.style.cssText = "width:100%;height:100%;object-fit:contain;min-height:0;min-width:0;";
-  const caption = document.createElement("div");
-  wrapper.append(canvas, caption);
+  wrapper.style.cssText="display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) 18px;box-sizing:border-box;width:100%;height:100%;max-width:100%;max-height:100%;min-width:0;min-height:0;contain:strict;overflow:hidden;color:#abb7ca;text-align:center;font:12px/18px sans-serif;";
+  const surface=document.createElement("div");
+  surface.style.cssText="position:relative;min-width:0;min-height:0;overflow:hidden;";
+  const canvas=document.createElement("canvas");
+  canvas.style.cssText="position:absolute;inset:0;margin:auto;max-width:100%;max-height:100%;object-fit:contain;display:block;";
+  function fitPreview(){
+    const k=Math.min(surface.clientWidth/canvas.width,surface.clientHeight/canvas.height);
+    if(!Number.isFinite(k)||k<=0)return;
+    canvas.style.width=Math.floor(canvas.width*k)+"px";
+    canvas.style.height=Math.floor(canvas.height*k)+"px";
+  }
+  surface.append(canvas);
+  const caption=document.createElement("div");
+  caption.style.cssText="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;";
+  wrapper.append(surface,caption);
+  const boundsObserver=new ResizeObserver(fitPreview);
+  boundsObserver.observe(surface);
+  const oldRemove=node.onRemoved;
+  node.onRemoved=function(...args){
+    boundsObserver.disconnect();
+    return oldRemove?.apply(this,args);
+  };
   if (backendReady === false) {
     const warning = document.createElement("div");
     warning.textContent = restartHint;
@@ -498,6 +515,7 @@ function installPreview(node, file, state) {
       const ratio = Math.min(1, 2048 / Math.max(W, H));
       canvas.width = Math.max(1, Math.round(W * ratio));
       canvas.height = Math.max(1, Math.round(H * ratio));
+      fitPreview();
       const ctx = canvas.getContext("2d");
       ctx.scale(canvas.width / W, canvas.height / H);
       ctx.drawImage(img, 0, 0);
@@ -521,7 +539,7 @@ function installPreview(node, file, state) {
   const preview = node.addDOMWidget("tri_region_preview", "tri-region-preview", wrapper, {
     serialize: false,
     hideOnZoom: false,
-    getMinHeight: () => Math.min(360, Math.max(165, node.size[0] * 0.48)),
+    getMinHeight: () => 110,
     surfaces: { panel: "never", canvas: "shown", vueNode: "shown" },
   });
   preview.serialize = false;
@@ -762,6 +780,11 @@ async function edit(name, json, done, job=null) {
   }
   // Keep child pixels clipped even if a parent is shrunk and expanded later.
   function apply(q) {
+    if(q.tool==="clearAll"){
+      for(const c of masks)c.clearRect(0,0,W,H);
+      box=[0,0,0,0];solid=false;fill=null;
+      return;
+    }
     if (q.tool === "fill") {
       fill = q.color;
       return;
@@ -1298,13 +1321,27 @@ async function edit(name, json, done, job=null) {
       close();
   }
   $("#cancel").onclick = cancel;
+  $("#clearAll").onclick=()=>{
+    drag=poly=resizing=hover=frame=null;
+    picking=proof=false;
+    layer=0;tool=lastTool(0);if(tool==="erase")tool="rect";
+    op="set";
+    commit({tool:"clearAll"});
+    notify("已清空三层遮罩，Ctrl + Z 可恢复");
+  };
   modal.oncancel = (e) => {
     e.preventDefault();
     cancel();
   };
   $("#save").onclick = async () => {
     if (poly) return notify("请先双击或按 Enter 闭合多边形。");
-    if (!hasMask(0)) return notify("蓝色送图区为空，请圈选后再保存。");
+    if (!hasMask(0)){
+      if(!job&&history.at(-1)?.tool==="clearAll"){
+        try{await done("",{img});close(true);}catch(e){notify(e.message);}
+        return;
+      }
+      return notify("蓝色送图区为空，请圈选后再保存。");
+    }
     const square = $("#square").checked;
     const [w, h] = sizeOf(box);
     if (w * h > 36000000) return notify("画布超过 3600 万像素，请减小尺寸。");
@@ -1424,9 +1461,22 @@ app.registerExtension({
     if (data.name === "TriRegionEditor" && Array.isArray(data.output_name))
       backendReady =
         dimensions.every((name, i) => data.output_name[6 + i] === name) &&
-        (!data.description || data.description.includes("TriRegion 1.7"));
+        (!data.description || data.description.match(/TriRegion 1\.[78]/));
   },
   nodeCreated(node) {
+    if (node.comfyClass==="TriRegionCanvas"){
+      const prev=node.onExecuted, draw=node.onDrawForeground;
+      node.onExecuted=function(msg){
+        prev?.apply(this,arguments);this._report=msg?.tri_report?.[0];this.setDirtyCanvas(true,true);
+      };
+      node.onDrawForeground=function(ctx){
+        draw?.call(this,ctx);
+        if(this.flags?.collapsed||!this._report)return;
+        ctx.save();ctx.fillStyle="#8dddc7";ctx.font="13px sans-serif";
+        ctx.fillText("上次运行 · "+this._report,0,-44,this.size[0]);ctx.restore();
+      };
+      return;
+    }
     if (node.comfyClass === "TriRegionRoundInput") return loopControls(node);
     if (node.comfyClass === "TriRegionRoundResult") return collectResult(node);
     if (node.comfyClass === "TriRegionRoundCompare") return installCompare(node);

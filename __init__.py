@@ -36,3 +36,12 @@ NODE_CLASS_MAPPINGS.update(TriRegionExternalEditor=TriRegionExternalEditor,
                            TriRegionRoundCompare=TriRegionRoundCompare)
 NODE_DISPLAY_NAME_MAPPINGS.update(TriRegionExternalEditor="三区域编辑器 · 仅外接图片",
                                   TriRegionRoundCompare="循环编辑 · 本轮对比")
+
+from .canvas_modes import TriRegionCanvas, TriRegionCanvasResult, TriRegionBranchColor
+for cls, label in (
+    (TriRegionCanvas, "工作模式 · 整图与扩图"),
+    (TriRegionCanvasResult, "工作模式 · 选择本轮结果"),
+    (TriRegionBranchColor, "局部调色 · 按需执行"),
+):
+    NODE_CLASS_MAPPINGS[cls.__name__]=cls
+    NODE_DISPLAY_NAME_MAPPINGS[cls.__name__]=label

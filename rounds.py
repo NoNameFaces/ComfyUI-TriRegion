@@ -39,9 +39,13 @@ class TriRegionRoundResult:
     OUTPUT_NODE=True
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required":{"image":("IMAGE",),"round":("TRI_ROUND",)}}
+        return {"required":{"image":("IMAGE",),"round":("TRI_ROUND",)},"optional":{"plan":("TRI_CANVAS",)}}
 
-    def collect(self,image,round):
+    def collect(self,image,round,plan=None):
+        if plan is not None:
+            round=dict(round,size=plan["size"])
+            if plan["op"]=="原图直通" or (plan["render"]=="仅调试" and plan["op"]!="局部重绘"):
+                round["enabled"]=False
         if image.ndim!=4 or image.shape[0]!=1 or list(image.shape[1:3])!=round["size"]:
             raise ValueError("循环结果须为贴回后的单张整图，超分请接在本节点之后。")
         ui={"tri_round":[round]}
@@ -73,10 +77,16 @@ class TriRegionRoundCompare:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"before": ("IMAGE",), "after": ("IMAGE",),
-                             "round": ("TRI_ROUND",)}}
+        return {"required": {"before": ("IMAGE",{"lazy":True}), "after": ("IMAGE",{"lazy":True}),
+                             "round": ("TRI_ROUND",)}, "optional":{"local_plan":("TRI_CANVAS",)}}
 
-    def compare(self, before, after, round):
+    def check_lazy_status(self,round,before=None,after=None,local_plan=None):
+        if local_plan and local_plan["op"]!="局部重绘":return []
+        return [k for k,v in (("before",before),("after",after)) if v is None]
+
+    def compare(self, before=None, after=None, round=None, local_plan=None):
+        if local_plan and local_plan["op"]!="局部重绘":
+            return {"ui":{"tri_compare":[{"inactive":True}]},"result":()}
         from nodes import PreviewImage
         if before.ndim != 4 or before.shape != after.shape or before.shape[0] != 1:
             raise ValueError("本轮对比需要两张同尺寸的单图。")
