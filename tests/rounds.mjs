@@ -33,3 +33,33 @@ n.widgets[1].value=false;
 await assert.rejects(buttons[0](),/打开循环/);
 assert.equal(calls,3);
 console.log("round controls OK");
+
+// The old pair may arrive after the next base has been selected.
+const doc={createElement:()=>({style:{},setAttribute(){},append(...children){this.children=children},replaceChildren(...children){this.children=children}})};
+const deferred=[];
+const load=url=>new Promise(resolve=>deferred.push(()=>resolve({style:{},url,naturalWidth:88,naturalHeight:64})));
+api.apiURL=u=>u;
+const {installCompare,invalidateRound,currentImage}=Function('api','document','loadImage',controls+';return {installCompare,invalidateRound,currentImage}')(api,doc,load);
+let wrap;
+const compare={type:"TriRegionRoundCompare",inputs:[{name:"round"}],getInputNode:()=>n,
+  size:[475,320],setSize(){},addDOMWidget(k,t,w){wrap=w;return {}}};
+editor.type="TriRegionExternalEditor";
+n.graph._nodes.push(compare);
+installCompare(compare);
+const [stage,slider]=wrap.children;
+const event=base=>({tri_compare:[{base,source:"19",files:[{filename:base},{filename:"after.png"}]}]});
+const first=compare.onExecuted(event("orig.png"));
+file.value="TriRegionRounds/test.png";
+invalidateRound(n);
+assert.equal(currentImage(editor,undefined),file.value);
+assert.equal(slider.disabled,true);
+const second=compare.onExecuted(event(file.value));
+deferred[2]();deferred[3]();await second;
+assert.equal(slider.disabled,false);
+const correct=stage.children[1];
+assert.ok(correct.url.includes("test.png"));
+deferred[0]();deferred[1]();await first;
+await compare.onExecuted(event("orig.png"));
+assert.equal(stage.children[1],correct);
+invalidateRound(n);assert.equal(stage.children.length,0);
+console.log("round compare and delayed preview OK");

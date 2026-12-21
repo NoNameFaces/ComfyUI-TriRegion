@@ -71,3 +71,40 @@ class Rounds(unittest.TestCase):
         self.assertTrue(torch.equal(got[8],rgb))
         with self.assertRaises(ValueError):
             pkg.TriRegionEditor().prepare("ignored.png","","","",rgb.expand(2,-1,-1,-1))
+
+    def test_external_never_reads_fallback_and_references_round_two(self):
+        editor=pkg.TriRegionExternalEditor()
+        self.assertNotIn("image",editor.INPUT_TYPES()["required"])
+        self.assertFalse(hasattr(editor,"IS_CHANGED"))
+        with self.assertRaises(ValueError):
+            editor.prepare(None,"","","")
+        image,_=src.load("start.png",True,"19")
+        a=editor.prepare(image,"","",make_regions("start.png",10))
+        edit=torch.zeros_like(a[0])
+        edit[...,0]=1
+        candidate=pkg.TriRegionPaste().paste(a[5],edit,0)[0]
+        result.collect(candidate,{"source":"19","base":"start.png","enabled":True,"size":[64,88]})
+        path="TriRegionRounds/b.png"
+        (self.root/"preview.png").rename(self.root/path)
+        base,meta=src.load(path,True,"19")
+        b=json.loads(make_regions(path,10))
+        b.update(fill="#FF00FF",canvas=[30,40])
+        with patch.object(pkg.regions,"image_path",side_effect=AssertionError("file fallback")):
+            outputs=editor.prepare(base,"","",json.dumps(b))
+        self.assertTrue(torch.equal(outputs[8],base))
+        self.assertEqual(outputs[0][0,20,15].tolist(),[1,0,1])
+        self.assertEqual(outputs[10][0,20,15].tolist(),[1,0,0])
+        self.assertEqual(outputs[10][0,0,0].tolist(),[1,1,1])
+        self.assertTrue(torch.equal(outputs[8],candidate))
+        compare=pkg.TriRegionRoundCompare()
+        with self.assertRaises(ValueError):
+            compare.compare(image,candidate,meta)
+        pairs=[]
+        def save(img):
+            pairs.append(img.clone())
+            return {"ui":{"images":[{"filename":str(len(pairs))+".png","type":"temp"}]}}
+        with patch.object(sys.modules["nodes"],"PreviewImage",return_value=types.SimpleNamespace(save_images=save)):
+            event=compare.compare(base,image,meta)["ui"]["tri_compare"][0]
+            self.assertEqual(event['base'],path)
+            self.assertTrue(torch.equal(pairs[0],candidate))
+            self.assertFalse(torch.equal(pairs[0],pairs[1]))

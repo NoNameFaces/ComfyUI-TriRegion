@@ -495,19 +495,34 @@ app.registerExtension({
     if (!state) return;
     state.type = "hidden";
     state.computeSize = () => [0, -4];
-    let latest;
+    function currentReference(info){
+      if(!info?.referenceBase)return true;
+      const port=(n,key)=>n?.getInputNode?.(n.inputs?.findIndex(x=>x.name===key));
+      const entry=port(port(node,"reference"),"image_in");
+      const name=entry?.widgets?.find(w=>w.name==="image")?.value;
+      return name===info.referenceBase;
+    }
+    let latest,invalidated=false;
+    node._triClear=()=>{
+      latest=undefined;
+      invalidated=true;
+      node.imgs=[];
+      node.images=[];
+      node.setDirtyCanvas?.(true,true);
+    };
     const prev = node.onExecuted;
     node.onExecuted = function (msg) {
       prev?.apply(this, arguments);
       latest = msg?.tri_skin?.[0];
+      invalidated=!latest||!currentReference(latest);
     };
     const btn = node.addWidget(
       "button",
       "取样与实时调色",
       null,
       async () => {
-        const info = app.nodeOutputs?.[node.id]?.tri_skin?.[0] || latest;
-        if (!info?.size) return alert("请先运行一次节点，载入原图和回图。");
+        const info = invalidated ? null : (latest || app.nodeOutputs?.[node.id]?.tri_skin?.[0]);
+        if (!info?.size||!currentReference(info)) return alert("请先运行本轮，载入当前底图和回图。");
         if (
           info.source !== get("source").value ||
           info.scope !== get("scope").value

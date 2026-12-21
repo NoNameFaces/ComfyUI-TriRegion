@@ -62,3 +62,30 @@ class TriRegionUpscalePlaceholder:
         return {"required":{"image":("IMAGE",)}}
     def passthrough(self,image):
         return (image,)
+
+
+class TriRegionRoundCompare:
+    """Create one matched pair tagged with the input that produced it."""
+    CATEGORY = "image/TriRegion"
+    FUNCTION = "compare"
+    OUTPUT_NODE = True
+    RETURN_TYPES = ()
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"before": ("IMAGE",), "after": ("IMAGE",),
+                             "round": ("TRI_ROUND",)}}
+
+    def compare(self, before, after, round):
+        from nodes import PreviewImage
+        if before.ndim != 4 or before.shape != after.shape or before.shape[0] != 1:
+            raise ValueError("本轮对比需要两张同尺寸的单图。")
+        base_name = getattr(before, "_tri_reference_base", None) or getattr(before, "_tri_source", None)
+        if base_name and base_name != round["base"]:
+            raise ValueError("对比底图与循环入口不匹配。")
+        files = []
+        for image in (before, after):
+            preview = PreviewImage().save_images(image.detach().cpu())["ui"]["images"]
+            files.append(preview[0])
+        return {"ui": {"tri_compare": [{"source": round["source"], "base": round["base"],
+                                       "files": files}]}, "result": ()}

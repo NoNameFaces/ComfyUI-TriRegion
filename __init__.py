@@ -29,3 +29,10 @@ for cls, label in (
 ):
     NODE_CLASS_MAPPINGS[cls.__name__]=cls
     NODE_DISPLAY_NAME_MAPPINGS[cls.__name__]=label
+
+from .regions import TriRegionExternalEditor
+from .rounds import TriRegionRoundCompare
+NODE_CLASS_MAPPINGS.update(TriRegionExternalEditor=TriRegionExternalEditor,
+                           TriRegionRoundCompare=TriRegionRoundCompare)
+NODE_DISPLAY_NAME_MAPPINGS.update(TriRegionExternalEditor="三区域编辑器 · 仅外接图片",
+                                  TriRegionRoundCompare="循环编辑 · 本轮对比")

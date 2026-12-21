@@ -215,7 +215,7 @@ function upstream(node,port){
 }
 function currentImage(node,file){
   const source=upstream(node,"image_in");
-  if (!source) return file.value;
+  if (!source) return node.inputs?.some(i=>i.name==="image_in"&&i.link!=null) ? null : file?.value;
   return triClass(source)==="TriRegionRoundInput" ? triWidget(source,"image")?.value : null;
 }
 function addButton(n,label,cb){
@@ -223,10 +223,115 @@ function addButton(n,label,cb){
   w.serialize=false;
   return w;
 }
+function isEditor(n){
+  return ["TriRegionEditor","TriRegionExternalEditor"].includes(triClass(n));
+}
+function matchesRound(n, pair){
+  const src=upstream(n,"round");
+  return !!src && !!pair && String(src.id)===pair.source && triWidget(src,"image")?.value===pair.base;
+}
+function installCompare(node){
+  const wrap=document.createElement("div"), stage=document.createElement("div");
+  const label=document.createElement("div"), slider=document.createElement("input");
+  wrap.style.cssText="height:100%;width:100%;display:grid;grid-template-rows:minmax(0,1fr) 22px 23px;overflow:hidden;color:#d5e1f2;font:12px/22px sans-serif;text-align:center";
+  stage.style.cssText="position:relative;overflow:hidden;background:#13181f;cursor:ew-resize;touch-action:none;border-radius:6px";
+  slider.type="range"; slider.min="0"; slider.max="100"; slider.value="50";
+  slider.style.cssText="width:100%;margin:0;accent-color:#6dd9c1";
+  slider.setAttribute("aria-label","左侧本轮底图，右侧处理结果");
+  wrap.append(stage,slider,label);
+  const w=node.addDOMWidget("tri_round_pair","tri-round-pair",wrap,{
+    serialize:false,hideOnZoom:false,getMinHeight:()=>180,
+    surfaces:{panel:"never",canvas:"shown",vueNode:"shown"},
+  });
+  w.serialize=false;w.serializeValue=()=>undefined;
+  let version=0,current=null,overlay,line;
+  function split(){
+    if(!overlay)return;
+    overlay.style.clipPath="inset(0 "+(100-slider.value)+"% 0 0)";
+    line.style.left=slider.value+"%";
+  }
+  slider.oninput=split;
+  stage.onpointerdown=e=>{
+    if(e.button!==0||!overlay)return;
+    stage.setPointerCapture(e.pointerId);
+    move(e);
+  };
+  function move(e){
+    const rect=stage.getBoundingClientRect();
+    slider.value=String(100*(e.clientX-rect.left)/rect.width);
+    split();
+  }
+  stage.onpointermove=e=>{if(stage.hasPointerCapture(e.pointerId))move(e);};
+  function reset(){
+    version++;
+    stage.replaceChildren();
+    current=overlay=line=null;
+    slider.disabled=true;
+    label.textContent="等待本轮运行 · 左侧底图 / 右侧结果";
+  }
+  reset();
+  node._triClear=reset;
+  const prev=node.onExecuted;
+  node.onExecuted=async function(msg){
+    prev?.apply(this,arguments);
+    const pair=msg?.tri_compare?.[0];
+    if(!matchesRound(node,pair))return;
+    reset();
+    const id=version;
+    current=pair;
+    label.textContent="载入本轮对比…";
+    try{
+      const [left,right]=await Promise.all(pair.files.map(f=>loadImage(api.apiURL("/view?"+
+        new URLSearchParams({type:"temp",subfolder:f.subfolder||"",filename:f.filename,t:Date.now()})))));
+      if(version!==id || !matchesRound(node,pair))return;
+      for(const img of [left,right]){
+        img.draggable=false;
+        img.style.cssText="position:absolute;inset:0;object-fit:contain;width:100%;height:100%;pointer-events:none";
+      }
+      line=document.createElement("div");
+      line.style.cssText="position:absolute;inset:0 auto 0 50%;width:2px;background:#fff;box-shadow:0 0 3px #111;pointer-events:none";
+      overlay=left;
+      stage.replaceChildren(right,left,line);
+      slider.disabled=false;
+      split();
+      label.textContent="本轮底图   ◂    "+left.naturalWidth+" × "+left.naturalHeight+"    ▸   处理结果";
+    }catch{
+      if(version===id)label.textContent="对比图已失效，请重新运行";
+    }
+  };
+  const draw=node.onDrawForeground;
+  node.onDrawForeground=function(...args){
+    draw?.apply(this,args);
+    if(current&&!matchesRound(node,current))reset();
+  };
+  node.setSize([Math.max(370,node.size[0]),Math.max(340,node.size[1])]);
+}
+function invalidateRound(source,clearRegions=true){
+  const nodes=source.graph?._nodes||[];
+  const editors=nodes.filter(n=>isEditor(n)&&upstream(n,"image_in")===source);
+  for(const editor of editors){
+    const state=triWidget(editor,"regions");
+    if(clearRegions&&state){state.value="";state.callback?.("");}
+    editor._triRefresh?.(true);
+    editor.setDirtyCanvas(true,true);
+  }
+  for(const n of nodes){
+    if(triClass(n)==="TriRegionRoundCompare"&&upstream(n,"round")===source)n._triClear?.();
+    if(triClass(n)==="TriRegionColor"&&["mask","reference"].some(p=>editors.includes(upstream(n,p)))){
+      const samples=triWidget(n,"samples");
+      if(samples&&clearRegions){samples.value="";samples.callback?.("");}
+      n._triClear?.();
+    }
+    if(triClass(n)==="ImageCompare"&&editors.includes(upstream(n,"image_a"))){
+      n.imgs=[];n.images=[];n.setDirtyCanvas?.(true,true);
+    }
+  }
+}
+
 function loopControls(node){
   const file=triWidget(node,"image");
   const enabled=()=>triWidget(node,"loop_enabled")?.value;
-  let pending=false;
+  let pending=false,switching=false;
   function history(){
     const list=node.properties.tri_history;
     return Array.isArray(list)&&list.at(-1)===file.value ? list : [file.value];
@@ -240,19 +345,9 @@ function loopControls(node){
     const choices=file.options?.values;
     if(Array.isArray(choices)&&!choices.includes(path)) choices.push(path);
     file.value=path;
-    file.callback?.(path);
-    for(const editor of g._nodes||[]){
-      if(triClass(editor)!=="TriRegionEditor"||upstream(editor,"image_in")!==node)continue;
-      const w=triWidget(editor,"regions");
-      w.value="";w.callback?.("");
-      for(const color of g._nodes||[]){
-        if(triClass(color)!=="TriRegionColor"||upstream(color,"mask")!==editor)continue;
-        const samples=triWidget(color,"samples");
-        if(samples){samples.value="";samples.callback?.("");}
-      }
-      editor._triRefresh?.(true);
-      editor.setDirtyCanvas(true,true);
-    }
+    switching=true;
+    try{file.callback?.(path);}finally{switching=false;}
+    invalidateRound(node);
     g.afterChange?.();
     g.change?.();
     node.setDirtyCanvas(true,true);
@@ -305,6 +400,15 @@ function loopControls(node){
   const old=file.callback;
   file.callback=function(...args){
     if(node._triCandidate?.base!==file.value)node._triCandidate=null;
+    if(!switching&&node.graph&&node.properties.tri_history?.at(-1)!==file.value){
+      // Preserve valid regions while LiteGraph restores widget values from a workflow.
+      const linked=(node.graph._nodes||[]).filter(n=>isEditor(n)&&upstream(n,"image_in")===node);
+      const changed=linked.some(n=>{
+        const raw=triWidget(n,"regions")?.value;
+        try{return !!raw&&JSON.parse(raw).name!==file.value;}catch{return true;}
+      });
+      invalidateRound(node,changed);
+    }
     if(node.properties.tri_history?.at(-1)!==file.value)node.properties.tri_history=[file.value];
     return old?.apply(this,args);
   };
@@ -425,8 +529,8 @@ function installPreview(node, file, state) {
   node.onDrawBackground = () => {
     if (currentImage(node,file) !== lastFile || state.value !== lastState) refresh();
   };
-  const oldCallback = file.callback;
-  file.callback = function (...args) {
+  const oldCallback = file?.callback;
+  if(file)file.callback = function (...args) {
     const result = oldCallback?.apply(this, args);
     refresh(true);
     return result;
@@ -439,7 +543,7 @@ function installPreview(node, file, state) {
       for (let i = this.outputs.length - 6; i < dimensions.length; i++)
         this.addOutput(dimensions[i], ["INT", "INT", "IMAGE", "MASK"][i]);
     }
-    if(backendReady&&!this.inputs?.some(x=>x.name==="image_in"))this.addInput("image_in","IMAGE",{shape:7});
+    if(file&&backendReady&&!this.inputs?.some(x=>x.name==="image_in"))this.addInput("image_in","IMAGE",{shape:7});
     requestAnimationFrame(() => refresh());
     return result;
   };
@@ -1325,11 +1429,12 @@ app.registerExtension({
   nodeCreated(node) {
     if (node.comfyClass === "TriRegionRoundInput") return loopControls(node);
     if (node.comfyClass === "TriRegionRoundResult") return collectResult(node);
-    if (node.comfyClass !== "TriRegionEditor") return;
+    if (node.comfyClass === "TriRegionRoundCompare") return installCompare(node);
+    if (!isEditor(node)) return;
     const get = (n) => node.widgets?.find((w) => w.name === n);
     const state = get("regions"),
       file = get("image");
-    if (!state || !file) return;
+    if (!state || (!file && node.comfyClass==="TriRegionEditor")) return;
     state.type = "hidden";
     state.computeSize = () => [0, -4];
     const btn = node.addWidget(
@@ -1345,6 +1450,11 @@ app.registerExtension({
             if (!node.graph) throw Error("工作流发生变化，请重新打开编辑器。");
             if (currentImage(node,file) !== name) throw Error("底图已改变，请重新打开编辑器。");
             node.graph?.beforeChange?.();
+            const entry=upstream(node,"image_in");
+            if(triClass(entry)==="TriRegionRoundInput"){
+              entry._triCandidate=null;
+              invalidateRound(entry,false);
+            }
             state.value = raw;
             state.callback?.(raw);
             refresh(true, ready);
@@ -1358,7 +1468,7 @@ app.registerExtension({
       { serialize: false },
     );
     btn.serialize = false;
-    file.label="本地底图（仅未接线时）";
+    if(file)file.label="本地底图（仅未接线时）";
     const refresh = installPreview(node, file, state);
     node._triRefresh=refresh;
     node.setSize([Math.max(node.size[0], 350), Math.max(node.size[1], 500)]);

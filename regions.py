@@ -367,3 +367,38 @@ class TriRegionFeather:
                                  for n in show.shape[1:3]), mode="area").movedim(1, -1)
         ui = PreviewImage().save_images(show)["ui"]
         return {"ui": ui, "result": ({**stitch, "alpha": alpha}, out, mask)}
+
+
+class TriRegionExternalEditor:
+    """No local file picker, fallback or file-based cache key on this node."""
+    CATEGORY = TriRegionEditor.CATEGORY
+    FUNCTION = "prepare"
+    RETURN_TYPES = TriRegionEditor.RETURN_TYPES + ("IMAGE",)
+    RETURN_NAMES = TriRegionEditor.RETURN_NAMES + ("reference_crop",)
+    DESCRIPTION = "只使用 image_in。本轮对比和调色请用未填色的 reference_crop。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "image_in": ("IMAGE",),
+            "mode": ([DUAL, SINGLE, RAW],),
+            "prompt": ("STRING", {"multiline": True, "default": "", "dynamicPrompts": False}),
+            "regions": ("STRING", {"default": "", "multiline": False, "dynamicPrompts": False}),
+        }, "hidden": {"unique_id": "UNIQUE_ID"}}
+
+    def prepare(self, image_in, mode, prompt, regions, unique_id=None):
+        if image_in is None:
+            raise ValueError("请连接本轮底图 image_in。")
+        outputs = TriRegionEditor().prepare(None, mode, prompt, regions, image_in, unique_id)
+        crop, plan = outputs[0], outputs[5]
+        reference = crop
+        if plan["color"] is not None:
+            # Restore only the painted pixels, keeping non-blue areas white.
+            x, y, right, bottom = plan["box"]
+            top, left, _, _ = plan["pad"]
+            reference = crop.clone()
+            area = reference[0, top:top+bottom-y, left:left+right-x]
+            edit = torch.from_numpy(plan["edit"])
+            area[edit] = outputs[8][0, y:bottom, x:right][edit]
+        reference._tri_reference_base = getattr(image_in, "_tri_source", None)
+        return (*outputs, reference)

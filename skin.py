@@ -374,6 +374,7 @@ class TriRegionSkinMatch:
         from nodes import PreviewImage
 
         independent = self.INDEPENDENT
+        reference_base = getattr(reference, "_tri_reference_base", None)
         bound = mask is not None
         if independent:
             original = image_cpu(edited_image)
@@ -515,6 +516,7 @@ class TriRegionSkinMatch:
                         "files": files,
                         "independent": independent,
                         "hasReference": reference is not None,
+                        "referenceBase": reference_base,
                         "masked": bound,
                         "batch": len(patches),
                         "region": key,
