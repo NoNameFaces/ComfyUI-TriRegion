@@ -25,8 +25,22 @@ class Modes(unittest.TestCase):
                 self.assertLess(abs(w*h/mp/1e6-1),.015)
                 self.assertLess(abs(w/h/ratio-1),.005)
         self.assertEqual(c.target_size(1,"指定宽高",0,2560,1080),(2560,1080))
-        self.assertRaises(ValueError,c.target_size,1,"指定宽高",0,3840,2160)
+        self.assertEqual(c.target_size(1,"指定宽高",0,3840,2160),(3840,2160))
+        for w,h in [(3840,2160),(2160,3840),(2880,2880)]:
+            self.assertEqual(c.target_size(w/h,c.UHD,0,0,0),(w,h))
+            self.assertEqual(c.target_size(w/h,"自定义 MP",8.2944,0,0),(w,h))
+        self.assertRaises(ValueError,c.target_size,1,"指定宽高",0,3842,2160)
         self.assertRaises(ValueError,c.target_size,1,"指定宽高",0,1279,720)
+    def test_prompts(self):
+        self.assertEqual(self.get(operation=c.FULL)[4],c.FULL_TEMPLATE+"\nTest")
+        self.assertEqual(self.get(operation=c.FULL,full_template="base",prompt_mode=c.DEFAULT)[4],"base")
+        self.assertEqual(self.get(prompt_mode=c.CUSTOM,instruction="{x}\nTest")[4],"{x}\nTest")
+        self.assertRaises(ValueError,self.get,prompt_mode=c.CUSTOM,instruction=" ")
+        result=self.get(expand_template="{width}×{height} {x} {y} {iw} {ih} {center}")
+        plan,_,w,h,prompt,_=result
+        self.assertEqual(prompt,f"{w}×{h} "+" ".join(map(str,plan["rect"]))+" 同时高清修复原图细节。\nTest")
+        for op in (c.DIRECT,c.LOCAL):
+            self.assertFalse(self.get(operation=op,prompt_mode=c.CUSTOM,instruction="")[4])
     def test_bypass_all_render_levels(self):
         for render in ("仅调试","预览","正式"):
             plan,canvas,*_=self.get(operation=c.DIRECT,render=render)

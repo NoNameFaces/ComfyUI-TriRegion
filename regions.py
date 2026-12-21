@@ -160,7 +160,7 @@ class TriRegionEditor:
     RETURN_TYPES = ("IMAGE", "IMAGE", "MASK", "MASK", "STRING", "TRIREGION", "INT", "INT", "IMAGE", "MASK")
     RETURN_NAMES = ("api_image", "guide_image", "edit_mask", "context_mask", "api_prompt", "stitch",
                     "api_width", "api_height", "original_image", "full_edit_mask")
-    DESCRIPTION = "TriRegion 1.8 · 先选择图片，再打开编辑器。仅保留蓝色选区内的原图，选区外补白。双图模式请另接 guide_image。api_width 和 api_height 为实际送图宽高。original_image 为未裁切原图，full_edit_mask 为整图红区。"
+    DESCRIPTION = "TriRegion 1.9 · 先选择图片，再打开编辑器。仅保留蓝色选区内的原图，选区外补白。双图模式请另接 guide_image。api_width 和 api_height 为实际送图宽高。original_image 为未裁切原图，full_edit_mask 为整图红区。"
 
     @classmethod
     def INPUT_TYPES(cls):

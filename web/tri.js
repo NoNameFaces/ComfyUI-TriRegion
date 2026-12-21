@@ -235,7 +235,7 @@ function installCompare(node){
   const label=document.createElement("div"), slider=document.createElement("input");
   wrap.style.cssText="height:100%;width:100%;display:grid;grid-template-rows:minmax(0,1fr) 22px 23px;overflow:hidden;color:#d5e1f2;font:12px/22px sans-serif;text-align:center";
   stage.style.cssText="position:relative;overflow:hidden;background:#13181f;cursor:ew-resize;touch-action:none;border-radius:6px";
-  slider.type="range"; slider.min="0"; slider.max="100"; slider.value="50";
+  slider.type="range"; slider.min="0"; slider.max="100"; slider.step="0.1"; slider.value="50";
   slider.style.cssText="width:100%;margin:0;accent-color:#6dd9c1";
   slider.setAttribute("aria-label","左侧本轮底图，右侧处理结果");
   wrap.append(stage,slider,label);
@@ -258,10 +258,13 @@ function installCompare(node){
   };
   function move(e){
     const rect=stage.getBoundingClientRect();
-    slider.value=String(100*(e.clientX-rect.left)/rect.width);
+    if(!rect.width)return;
+    slider.value=String(Math.min(100,Math.max(0,100*(e.clientX-rect.left)/rect.width)));
     split();
   }
-  stage.onpointermove=e=>{if(stage.hasPointerCapture(e.pointerId))move(e);};
+  stage.onpointerenter=stage.onpointermove=e=>{
+    if(overlay&&(e.pointerType==="mouse"||e.pointerType==="pen"||stage.hasPointerCapture(e.pointerId)))move(e);
+  };
   function reset(){
     version++;
     stage.replaceChildren();
@@ -1461,13 +1464,13 @@ app.registerExtension({
     if (data.name === "TriRegionEditor" && Array.isArray(data.output_name))
       backendReady =
         dimensions.every((name, i) => data.output_name[6 + i] === name) &&
-        (!data.description || data.description.match(/TriRegion 1\.[78]/));
+        (!data.description || data.description.match(/TriRegion 1\.[789]/));
   },
   nodeCreated(node) {
     if (node.comfyClass==="TriRegionCanvas"){
       const prev=node.onExecuted, draw=node.onDrawForeground;
       node.onExecuted=function(msg){
-        prev?.apply(this,arguments);this._report=msg?.tri_report?.[0];this.setDirtyCanvas(true,true);
+        prev?.apply(this,arguments);this._report=msg?.tri_report?.[0];this._triPrompt=msg?.tri_prompt?.[0];this.setDirtyCanvas(true,true);
       };
       node.onDrawForeground=function(ctx){
         draw?.call(this,ctx);
